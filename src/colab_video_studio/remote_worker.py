@@ -14,6 +14,7 @@ from __future__ import annotations
 import builtins
 import importlib
 import importlib.metadata
+import importlib.util
 import inspect
 import json
 import os
@@ -602,22 +603,18 @@ def _run_ltx25(
 
 
 def _ensure_diffusers_video(needed_class: Optional[str] = None, need_bnb: bool = False) -> None:
-    pkgs_missing = False
-    for pkg in ("diffusers", "transformers", "accelerate", "imageio", "ftfy"):
-        try:
-            importlib.import_module(pkg)
-        except Exception:
-            pkgs_missing = True
-            break
+    pkgs_missing = any(
+        importlib.util.find_spec(pkg) is None
+        for pkg in ("diffusers", "transformers", "accelerate", "imageio", "ftfy", "sentencepiece", "av")
+    )
     if pkgs_missing:
         print("[colab-video-studio] Installing Diffusers video dependencies...", flush=True)
         _pip_install(DIFFUSERS_VIDEO_PIP_DEPS)
+        _purge_modules(("diffusers", "transformers", "huggingface_hub", "accelerate", "ftfy"))
 
-    if need_bnb:
-        try:
-            import bitsandbytes  # noqa: F401
-        except Exception:
-            _pip_install(["bitsandbytes>=0.45.0"])
+    if need_bnb and importlib.util.find_spec("bitsandbytes") is None:
+        _pip_install(["bitsandbytes>=0.45.0"])
+        _purge_modules(("bitsandbytes", "diffusers", "transformers"))
 
     if needed_class:
         import diffusers  # type: ignore
