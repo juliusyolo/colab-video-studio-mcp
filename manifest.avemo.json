@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1",
   "slug": "colab-video-studio",
-  "version": "1.1.3",
+  "version": "1.2.0",
   "name": "Colab Video Studio",
   "summary": "Universal one-click MCP service to run mainstream open-source AI video models on Google Colab GPUs (Wan 2.2/2.1, Lightricks LTX-2.5 + 48kHz audio, HunyuanVideo, CogVideoX 1.5, and any Diffusers video model).",
   "description": "Generate high-quality videos (Text-to-Video, Image-to-Video, and First-Last-Frame FLF2V) on Google Colab GPUs from any environment (macOS, Linux, or Windows) with zero local cloning.\n\n### Supported Mainstream Open-Source Video Models\n- **Wan 2.2 & Wan 2.1 (Apache-2.0, ungated)**: `wan-2.2-ti2v-5b` (720p unified T2V+I2V), `wan-2.2-t2v-14b`, `wan-2.2-i2v-14b`, `wan-2.1-t2v-1.3b` (T4-friendly), `wan-2.1-i2v-14b`\n- **Lightricks LTX-2.5**: `ltx-2.5` (22B two-stage distilled T2V/I2V/FLF2V with native 48kHz synchronized audio)\n- **Tencent HunyuanVideo (ungated)**: `hunyuan-video`\n- **Zhipu CogVideoX 1.5 (ungated)**: `cogvideox-1.5-5b`, `cogvideox-1.5-5b-i2v`\n- **Custom Diffusers Repo**: `custom` + any Hugging Face `model_id` (plus LoRA loading, `flow_shift`, dual-expert `guidance_scale_2`, `embedded_guidance_scale`, `use_dynamic_cfg`, 4/8-bit quantization, CPU/disk offload, and VAE tiling/slicing).\n\n### One-Time Prerequisites\n1. Install [uv](https://docs.astral.sh/uv/) (`uvx` in PATH). `google-colab-cli` is bundled automatically.\n2. Sign in to Google Colab once in a terminal: `uvx --from google-colab-cli colab --auth oauth2 sessions`.\n3. Optional: provide a Hugging Face Read Token in `hfToken` for gated models such as `Lightricks/LTX-2.5` (Wan 2.2/2.1, HunyuanVideo, and CogVideoX 1.5 work ungated).",
@@ -28,7 +28,7 @@
     "args": [
       "--quiet",
       "--from",
-      "git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.1.3",
+      "git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.2.0",
       "colab-video-studio-mcp"
     ],
     "env": {

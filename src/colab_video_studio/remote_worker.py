@@ -481,6 +481,7 @@ def _load_ltx25(params: Dict[str, Any]) -> Dict[str, Any]:
         "audio_vae": LTX25_WEIGHT_FILES["audio_vae"],
         "spatial_upsampler": LTX25_WEIGHT_FILES["spatial_upsampler"],
     }
+    _ensure_disk_headroom(min_free_gb=80.0, keep_substr="ltx")
     Path(model_dir).mkdir(parents=True, exist_ok=True)
     from huggingface_hub import hf_hub_download  # type: ignore
 
@@ -650,15 +651,58 @@ def _resolve_torch_dtype(dtype_pref: str, runtime: Dict[str, Any]) -> Any:
     return torch.bfloat16
 
 
+def _ensure_disk_headroom(min_free_gb: float = 65.0, keep_substr: str = "") -> None:
+    """Prune oldest Hugging Face hub model caches when Colab VM free disk runs low."""
+    target = "/content" if os.path.isdir("/content") else "."
+    try:
+        free_gb = shutil.disk_usage(target).free / (1024**3)
+    except Exception:
+        return
+    if free_gb >= min_free_gb:
+        return
+
+    hub_dir = Path(os.environ.get("HF_HUB_CACHE") or (Path.home() / ".cache" / "huggingface" / "hub"))
+    candidates: List[Path] = []
+    if hub_dir.is_dir():
+        for item in hub_dir.glob("models--*"):
+            if keep_substr and keep_substr.lower() in item.name.lower():
+                continue
+            candidates.append(item)
+    ltx_dir = Path(LTX25_DEFAULT_MODEL_DIR)
+    if ltx_dir.is_dir() and "ltx" not in keep_substr.lower():
+        candidates.append(ltx_dir)
+
+    candidates.sort(key=lambda p: p.stat().st_mtime)
+    for victim in candidates:
+        try:
+            print(
+                f"[colab-video-studio] Low disk ({free_gb:.1f} GB free < {min_free_gb:.0f} GB); pruning cached weights: {victim}",
+                flush=True,
+            )
+            shutil.rmtree(victim, ignore_errors=True)
+            free_gb = shutil.disk_usage(target).free / (1024**3)
+            if free_gb >= min_free_gb:
+                break
+        except Exception:
+            continue
+
+
 def _apply_video_memory_opts(
     pipe: Any,
     runtime: Dict[str, Any],
     params: Dict[str, Any],
+    model_key: str = "",
 ) -> Dict[str, Any]:
     vram = runtime.get("vram_total_gb") or 16.0
+    heavy_14b = model_key in {"wan-2.2-t2v-14b", "wan-2.2-i2v-14b", "wan-2.1-i2v-14b", "hunyuan-video"}
     offload = str(params.get("offload_mode") or "auto").strip().lower()
     if offload == "auto":
-        if vram >= 75.0:
+        if heavy_14b:
+            if vram >= 36.0:
+                offload = "model_cpu"
+            else:
+                offload = "sequential_cpu"
+        elif vram >= 75.0:
             offload = "none"
         elif vram >= 22.0:
             offload = "model_cpu"
@@ -755,6 +799,7 @@ def _load_diffusers_video(
     if cls is None:
         cls = diffusers.DiffusionPipeline
 
+    _ensure_disk_headroom(min_free_gb=65.0, keep_substr=repo_id.replace("/", "--"))
     print(f"[colab-video-studio] Loading {cls.__name__} from {repo_id} ({torch_dtype})...", flush=True)
     try:
         pipe = cls.from_pretrained(repo_id, **load_kwargs)
@@ -808,7 +853,7 @@ def _load_diffusers_video(
         if params.get("lora_scale") is not None and hasattr(pipe, "fuse_lora"):
             pipe.fuse_lora(lora_scale=float(params["lora_scale"]))
 
-    profile = _apply_video_memory_opts(pipe, runtime, params)
+    profile = _apply_video_memory_opts(pipe, runtime, params, model_key=model_key)
     profile["dtype"] = str(torch_dtype).replace("torch.", "")
     profile["quantization"] = quant
     profile["pipeline_class"] = pipe.__class__.__name__
