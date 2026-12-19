@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 RESULT_SENTINEL = "__COLAB_VIDEO_STUDIO_RESULT_JSON__:"
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 LTX2_REPO_URL = "https://github.com/Lightricks/LTX-2.git"
 LTX2_REPO_DIR = "/content/LTX-2"
@@ -45,7 +46,7 @@ LTX25_WEIGHT_FILES = {
 
 LTX25_PIP_DEPS = [
     "huggingface_hub>=0.30.0",
-    "hf_transfer>=0.1.8",
+    "hf_xet>=1.0.0",
     "transformers>=5.8.0,<5.15",
     "accelerate>=1.0.0",
     "safetensors>=0.4.5",
@@ -64,7 +65,7 @@ DIFFUSERS_VIDEO_PIP_DEPS = [
     "transformers>=4.49.0",
     "accelerate>=1.0.0",
     "huggingface_hub>=0.30.0",
-    "hf_transfer>=0.1.8",
+    "hf_xet>=1.0.0",
     "safetensors>=0.4.5",
     "sentencepiece>=0.2.0",
     "ftfy>=6.2.0",
