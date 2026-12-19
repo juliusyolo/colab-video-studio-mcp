@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from . import __version__
 from .client import ColabVideoClient, ColabVideoError
 from .config import load_config
+from .jobs import cancel_job, get_job_status
 from .models import VALID_VIDEO_MODELS
 
 
@@ -96,6 +97,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     pr = sub.add_parser("restart", help="Restart remote kernel (clears VRAM).")
     pr.add_argument("-s", "--session", default=None)
+
+    pj = sub.add_parser("job-status", help="Inspect background job status or list recent jobs.")
+    pj.add_argument("job_id", nargs="?", default=None)
+    pj.add_argument("--wait", type=float, default=0.0)
+
+    pjc = sub.add_parser("job-cancel", help="Cancel a running background job.")
+    pjc.add_argument("job_id")
 
     px = sub.add_parser("stop", help="Stop one or all Colab sessions.")
     px.add_argument("-s", "--session", default=None)
@@ -183,6 +191,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "restart":
             _print_json(client.restart_kernel(args.session), compact=args.compact)
             return 0
+        if args.command == "job-status":
+            r = get_job_status(client.config, job_id=args.job_id, wait_seconds=args.wait)
+            _print_json(r, compact=args.compact)
+            return 0 if r.get("ok") else 1
+        if args.command == "job-cancel":
+            r = cancel_job(client.config, job_id=args.job_id)
+            _print_json(r, compact=args.compact)
+            return 0 if r.get("ok") else 1
         if args.command == "stop":
             _print_json(client.stop_session(session_name=args.session, stop_all=args.all), compact=args.compact)
             return 0

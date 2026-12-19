@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -203,20 +204,77 @@ class ColabVideoClient:
         eff_timeout = timeout if timeout is not None else self.config.control_timeout
         max_attempts = 3 if retry_transient else 1
         res = CommandResult(1, "", "")
+        stream_logs = os.environ.get("COLAB_VIDEO_STREAM_LOGS") == "1"
+        if stream_logs:
+            print(f"[colab-cli] $ {_redact_args(args)}", flush=True)
         for attempt in range(max_attempts):
             try:
-                kw: Dict[str, Any] = {
-                    "capture_output": True,
-                    "text": True,
-                    "timeout": eff_timeout,
-                    "env": self._subprocess_env(),
-                    "check": False,
-                }
-                if stdin_text is not None:
-                    kw["input"] = stdin_text
+                if stream_logs and args and args[0] in {"exec", "new", "upload", "download"}:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=self._subprocess_env(),
+                        bufsize=1,
+                    )
+                    if stdin_text is not None and proc.stdin is not None:
+                        try:
+                            proc.stdin.write(stdin_text)
+                            proc.stdin.close()
+                        except Exception:
+                            pass
+                    out_chunks: List[str] = []
+                    err_chunks: List[str] = []
+
+                    def _pump(pipe: Any, bucket: List[str], tag: str) -> None:
+                        if pipe is None:
+                            return
+                        try:
+                            for line in pipe:
+                                bucket.append(line)
+                                if not line.startswith(RESULT_SENTINEL):
+                                    sys.stdout.write(f"{tag}{line}")
+                                    sys.stdout.flush()
+                        finally:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
+
+                    t_out = threading.Thread(target=_pump, args=(proc.stdout, out_chunks, ""), daemon=True)
+                    t_err = threading.Thread(target=_pump, args=(proc.stderr, err_chunks, "[stderr] "), daemon=True)
+                    t_out.start()
+                    t_err.start()
+                    try:
+                        rc = proc.wait(timeout=eff_timeout)
+                    except subprocess.TimeoutExpired as exc:
+                        proc.kill()
+                        t_out.join(timeout=2.0)
+                        t_err.join(timeout=2.0)
+                        raise ColabVideoError(
+                            f"Colab CLI timed out after {eff_timeout:.0f}s: {_redact_args(args)}",
+                            stdout="".join(out_chunks),
+                            stderr="".join(err_chunks),
+                        ) from exc
+                    t_out.join(timeout=2.0)
+                    t_err.join(timeout=2.0)
+                    res = CommandResult(rc, "".join(out_chunks), "".join(err_chunks))
                 else:
-                    kw["stdin"] = subprocess.DEVNULL
-                proc = subprocess.run(cmd, **kw)
+                    kw: Dict[str, Any] = {
+                        "capture_output": True,
+                        "text": True,
+                        "timeout": eff_timeout,
+                        "env": self._subprocess_env(),
+                        "check": False,
+                    }
+                    if stdin_text is not None:
+                        kw["input"] = stdin_text
+                    else:
+                        kw["stdin"] = subprocess.DEVNULL
+                    proc = subprocess.run(cmd, **kw)
+                    res = CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")
             except subprocess.TimeoutExpired as exc:
                 raise ColabVideoError(
                     f"Colab CLI timed out after {eff_timeout:.0f}s: {_redact_args(args)}",
@@ -224,7 +282,6 @@ class ColabVideoClient:
                     stderr=(exc.stderr or "") if isinstance(exc.stderr, str) else "",
                 ) from exc
 
-            res = CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")
             if res.returncode == 0:
                 return res
             if attempt + 1 < max_attempts and _match_any(

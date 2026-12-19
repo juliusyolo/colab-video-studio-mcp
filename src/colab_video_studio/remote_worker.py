@@ -59,7 +59,7 @@ LTX25_PIP_DEPS = [
 ]
 
 DIFFUSERS_VIDEO_PIP_DEPS = [
-    "diffusers>=0.34.0",
+    "diffusers>=0.35.0",
     "transformers>=4.49.0",
     "accelerate>=1.0.0",
     "huggingface_hub>=0.30.0",
@@ -350,6 +350,14 @@ def _pip_install(packages: List[str]) -> None:
     importlib.invalidate_caches()
 
 
+def _purge_modules(prefixes: Tuple[str, ...]) -> None:
+    """Drop previously imported packages so newly upgraded wheels take effect in-process."""
+    for mod_name in list(sys.modules.keys()):
+        if any(mod_name == p or mod_name.startswith(p + ".") for p in prefixes):
+            sys.modules.pop(mod_name, None)
+    importlib.invalidate_caches()
+
+
 def _parse_ver_tuple(ver_str: str) -> Tuple[int, ...]:
     nums: List[int] = []
     for part in ver_str.split("."):
@@ -436,6 +444,7 @@ def _ensure_ltx2_installed(repo_dir: str = LTX2_REPO_DIR) -> None:
     if needs_deps:
         print("[colab-video-studio] Installing LTX-2.5 dependencies...", flush=True)
         _pip_install(LTX25_PIP_DEPS)
+        _purge_modules(("transformers", "huggingface_hub", "accelerate", "ltx_core", "ltx_pipelines"))
 
     for p in (core_src, pipe_src):
         if p not in sys.path:
@@ -619,7 +628,8 @@ def _ensure_diffusers_video(needed_class: Optional[str] = None, need_bnb: bool =
                 flush=True,
             )
             _pip_install(["git+https://github.com/huggingface/diffusers.git"])
-            importlib.reload(diffusers)
+            _purge_modules(("diffusers",))
+            import diffusers  # type: ignore  # noqa: F401
 
 
 def _resolve_torch_dtype(dtype_pref: str, runtime: Dict[str, Any]) -> Any:
@@ -750,8 +760,30 @@ def _load_diffusers_video(
     print(f"[colab-video-studio] Loading {cls.__name__} from {repo_id} ({torch_dtype})...", flush=True)
     try:
         pipe = cls.from_pretrained(repo_id, **load_kwargs)
-    except Exception:
-        if cls is not diffusers.DiffusionPipeline:
+    except Exception as first_exc:
+        if any(tok in str(first_exc) for tok in ("expand_timesteps", "unexpected keyword", "boundary_ratio")):
+            print(
+                f"[colab-video-studio] Installed diffusers lacks support for {repo_id} ({first_exc}); "
+                "upgrading diffusers from GitHub main and retrying...",
+                flush=True,
+            )
+            _pip_install(["git+https://github.com/huggingface/diffusers.git"])
+            _purge_modules(("diffusers",))
+            import diffusers  # type: ignore
+
+            cls = getattr(diffusers, needed_cls, None) if needed_cls else diffusers.DiffusionPipeline
+            if cls is None:
+                cls = diffusers.DiffusionPipeline
+            if family == "wan" and hasattr(diffusers, "AutoencoderKLWan"):
+                vae_kw = {"subfolder": "vae", "torch_dtype": torch.float32}
+                if token:
+                    vae_kw["token"] = token
+                try:
+                    load_kwargs["vae"] = diffusers.AutoencoderKLWan.from_pretrained(repo_id, **vae_kw)
+                except Exception:
+                    pass
+            pipe = cls.from_pretrained(repo_id, **load_kwargs)
+        elif cls is not diffusers.DiffusionPipeline:
             pipe = diffusers.DiffusionPipeline.from_pretrained(repo_id, **load_kwargs)
         else:
             raise

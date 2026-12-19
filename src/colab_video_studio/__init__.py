@@ -1,3 +1,3 @@
-"""Universal Google Colab Open-Source Video Studio (MCP & CLI)."""
+"""Colab Video Studio — Universal MCP Server & CLI for Open-Source Video Models on Google Colab."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

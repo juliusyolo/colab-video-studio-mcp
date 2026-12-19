@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, TextIO
 from . import __version__
 from .client import ColabVideoClient, ColabVideoError
 from .config import VideoStudioConfig, load_config
+from .jobs import cancel_job, get_job_status, start_background_job
 from .models import VALID_VIDEO_MODELS
 
 SERVER_NAME = "colab-video-studio-mcp"
@@ -29,9 +30,21 @@ SERVER_INSTRUCTIONS = (
     "- Any custom Diffusers video repo via `model='custom'` + `model_id`.\n\n"
     "Workflow:\n"
     "1. Call `video_list_models` to inspect available models, VRAM tiers, and defaults, or `video_doctor` to check Colab auth & CU balance.\n"
-    "2. Call `video_generate` with `prompt` (and optional `model`, `ref_image`, `last_image`, `aspect_ratio`, `num_frames`, `steps`, `guidance_scale`, `flow_shift`, `lora_path`, etc.).\n"
-    "3. Always call `video_stop_session` when finished to stop Google Colab Compute Units billing."
+    "2. Call `video_generate` (or `video_start_session`) with `prompt` and model params. Long operations run in a detached background job and return early within `wait_seconds` (default 18s) with `job_id` so MCP client timeouts are never exceeded.\n"
+    "3. If `status == 'running'`, poll `video_job_status(job_id=..., wait_seconds=20)` until `status == 'completed'`.\n"
+    "4. Always call `video_stop_session` when finished to stop Google Colab Compute Units billing."
 )
+
+_MAX_MCP_WAIT_SECONDS = 24.0
+
+
+def _clamp_wait(raw: Any, default: float = 18.0) -> float:
+    if raw is None:
+        return default
+    try:
+        return max(0.0, min(_MAX_MCP_WAIT_SECONDS, float(raw)))
+    except Exception:
+        return default
 
 _MODEL_ENUM = list(VALID_VIDEO_MODELS)
 _GPU_ENUM = ["AUTO", "H100", "A100", "L4", "G4", "T4", "CPU"]
@@ -86,6 +99,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "video_vae": {"type": "string", "enum": ["auto", "conv", "diffusion"]},
                 "warmup": {"type": "boolean"},
                 "force_recreate": {"type": "boolean"},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 24, "description": "Max seconds to wait before returning running job_id (default 18s, prevents 30s MCP timeouts)."},
             },
             "additionalProperties": False,
         },
@@ -139,8 +153,33 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "extra_params": {"type": "object", "description": "Additional pipeline-specific keyword arguments forwarded directly to the model."},
                 "reload_model": {"type": "boolean", "description": "Force reloading cached model weights."},
                 "stop_after": {"type": "boolean", "description": "Immediately stop Colab VM after download to stop billing."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 24, "description": "Max seconds to wait before returning running job_id (default 18s, prevents 30s MCP timeouts)."},
             },
             "required": ["prompt"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "video_job_status",
+        "description": "Poll a running background video_start_session or video_generate job (waiting up to wait_seconds) or list recent jobs if job_id is omitted.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Background job ID returned by video_start_session or video_generate. Omit to list recent jobs."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 24, "description": "Max seconds to wait for completion before returning current status & log_tail (default 18s)."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "video_job_cancel",
+        "description": "Cancel a running local background job process by job_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False},
@@ -208,17 +247,21 @@ class VideoStudioMcpServer:
                     for k in ("model_id", "model_dir", "offload_mode", "quantization", "dtype", "video_vae")
                     if k in arguments and arguments[k] is not None
                 }
-                return self._ok(
-                    self.client.start_session(
-                        session_name=arguments.get("session_name"),
-                        gpu=arguments.get("gpu"),
-                        high_mem=arguments.get("high_mem"),
-                        warmup=bool(arguments.get("warmup", False)),
-                        model=arguments.get("model"),
-                        params=extra,
-                        force_recreate=bool(arguments.get("force_recreate", False)),
-                    )
+                res = start_background_job(
+                    self.client.config,
+                    action="start_session",
+                    kwargs={
+                        "session_name": arguments.get("session_name"),
+                        "gpu": arguments.get("gpu"),
+                        "high_mem": arguments.get("high_mem"),
+                        "warmup": bool(arguments.get("warmup", False)),
+                        "model": arguments.get("model"),
+                        "params": extra,
+                        "force_recreate": bool(arguments.get("force_recreate", False)),
+                    },
+                    wait_seconds=_clamp_wait(arguments.get("wait_seconds"), default=18.0),
                 )
+                return self._ok(res, is_error=not res.get("ok", False))
             if name == "video_generate":
                 prompt = arguments.get("prompt")
                 if not isinstance(prompt, str) or not prompt.strip():
@@ -228,21 +271,38 @@ class VideoStudioMcpServer:
                     for k in _GEN_PARAM_KEYS
                     if k in arguments and arguments[k] is not None
                 }
-                return self._ok(
-                    self.client.generate(
-                        prompt=prompt,
-                        model=arguments.get("model"),
-                        ref_image=arguments.get("ref_image"),
-                        last_image=arguments.get("last_image"),
-                        output_dir=arguments.get("output_dir"),
-                        output_name=arguments.get("output_name"),
-                        session_name=arguments.get("session_name"),
-                        gpu=arguments.get("gpu"),
-                        params=params,
-                        reload_model=bool(arguments.get("reload_model", False)),
-                        stop_after=bool(arguments.get("stop_after", False)),
-                    )
+                res = start_background_job(
+                    self.client.config,
+                    action="generate",
+                    kwargs={
+                        "prompt": prompt,
+                        "model": arguments.get("model"),
+                        "ref_image": arguments.get("ref_image"),
+                        "last_image": arguments.get("last_image"),
+                        "output_dir": arguments.get("output_dir"),
+                        "output_name": arguments.get("output_name"),
+                        "session_name": arguments.get("session_name"),
+                        "gpu": arguments.get("gpu"),
+                        "params": params,
+                        "reload_model": bool(arguments.get("reload_model", False)),
+                        "stop_after": bool(arguments.get("stop_after", False)),
+                    },
+                    wait_seconds=_clamp_wait(arguments.get("wait_seconds"), default=18.0),
                 )
+                return self._ok(res, is_error=not res.get("ok", False))
+            if name == "video_job_status":
+                res = get_job_status(
+                    self.client.config,
+                    job_id=arguments.get("job_id"),
+                    wait_seconds=_clamp_wait(arguments.get("wait_seconds"), default=18.0 if arguments.get("job_id") else 0.0),
+                )
+                return self._ok(res, is_error=not res.get("ok", False))
+            if name == "video_job_cancel":
+                jid = arguments.get("job_id")
+                if not isinstance(jid, str) or not jid.strip():
+                    return self._err("Missing required string parameter: job_id")
+                res = cancel_job(self.client.config, job_id=jid)
+                return self._ok(res, is_error=not res.get("ok", False))
             if name == "video_restart_kernel":
                 return self._ok(self.client.restart_kernel(arguments.get("session_name")))
             if name == "video_stop_session":

@@ -209,9 +209,11 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(len(lines), 6)
 
         tools = [t["name"] for t in lines[1]["result"]["tools"]]
-        self.assertEqual(len(tools), 8)
+        self.assertEqual(len(tools), 10)
         self.assertIn("video_list_models", tools)
         self.assertIn("video_generate", tools)
+        self.assertIn("video_job_status", tools)
+        self.assertIn("video_job_cancel", tools)
 
         models_body = json.loads(lines[2]["result"]["content"][0]["text"])
         model_ids = [m["id"] for m in models_body["models"]]
@@ -224,6 +226,44 @@ class IntegrationTests(unittest.TestCase):
         gen_body = json.loads(lines[4]["result"]["content"][0]["text"])
         self.assertTrue(gen_body["ok"])
         self.assertTrue(Path(gen_body["output_path"]).is_file())
+
+    def test_async_job_detached_poll(self) -> None:
+        srv = VideoStudioMcpServer(self.client)
+        r1 = srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "video_generate",
+                    "arguments": {
+                        "prompt": "Async detached smoke clip",
+                        "model": "demo",
+                        "duration": 1.0,
+                        "wait_seconds": 0,
+                    },
+                },
+            }
+        )
+        body1 = json.loads(r1["result"]["content"][0]["text"])
+        self.assertTrue(body1["ok"])
+        self.assertIn("job_id", body1)
+
+        r2 = srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "video_job_status",
+                    "arguments": {"job_id": body1["job_id"], "wait_seconds": 20},
+                },
+            }
+        )
+        body2 = json.loads(r2["result"]["content"][0]["text"])
+        self.assertTrue(body2["ok"], f"Unexpected job failure: {body2}")
+        self.assertEqual(body2["status"], "completed")
+        self.assertTrue(Path(body2["output_path"]).is_file())
 
 
 if __name__ == "__main__":
