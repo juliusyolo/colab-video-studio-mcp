@@ -1,0 +1,246 @@
+{
+  "schemaVersion": "1",
+  "slug": "colab-video-studio",
+  "version": "1.0.0",
+  "name": "Colab Video Studio",
+  "summary": "Universal one-click MCP service to run mainstream open-source AI video models on Google Colab GPUs (Wan 2.2/2.1, Lightricks LTX-2.5 + 48kHz audio, HunyuanVideo, CogVideoX 1.5, and any Diffusers video model).",
+  "description": "Generate high-quality videos (Text-to-Video, Image-to-Video, and First-Last-Frame FLF2V) on Google Colab GPUs from any environment (macOS, Linux, or Windows) with zero local cloning.\n\n### Supported Mainstream Open-Source Video Models\n- **Wan 2.2 & Wan 2.1 (Apache-2.0, ungated)**: `wan-2.2-ti2v-5b` (720p unified T2V+I2V), `wan-2.2-t2v-14b`, `wan-2.2-i2v-14b`, `wan-2.1-t2v-1.3b` (T4-friendly), `wan-2.1-i2v-14b`\n- **Lightricks LTX-2.5**: `ltx-2.5` (22B two-stage distilled T2V/I2V/FLF2V with native 48kHz synchronized audio)\n- **Tencent HunyuanVideo (ungated)**: `hunyuan-video`\n- **Zhipu CogVideoX 1.5 (ungated)**: `cogvideox-1.5-5b`, `cogvideox-1.5-5b-i2v`\n- **Custom Diffusers Repo**: `custom` + any Hugging Face `model_id` (plus LoRA loading, `flow_shift`, dual-expert `guidance_scale_2`, `embedded_guidance_scale`, `use_dynamic_cfg`, 4/8-bit quantization, CPU/disk offload, and VAE tiling/slicing).\n\n### One-Time Prerequisites\n1. Install [uv](https://docs.astral.sh/uv/) (`uvx` in PATH). `google-colab-cli` is bundled automatically.\n2. Sign in to Google Colab once in a terminal: `uvx --from google-colab-cli colab --auth oauth2 sessions`.\n3. Optional: provide a Hugging Face Read Token in `hfToken` for gated models such as `Lightricks/LTX-2.5` (Wan 2.2/2.1, HunyuanVideo, and CogVideoX 1.5 work ungated).",
+  "category": "automation",
+  "tags": [
+    "video",
+    "ai-video",
+    "google-colab",
+    "wan-2.2",
+    "ltx-2.5",
+    "hunyuan-video",
+    "cogvideox",
+    "diffusers",
+    "i2v",
+    "mcp"
+  ],
+  "homepageUrl": "https://github.com/juliusyolo/colab-video-studio-mcp",
+  "docsUrl": "https://github.com/juliusyolo/colab-video-studio-mcp#readme",
+  "driver": {
+    "kind": "mcp",
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "--quiet",
+      "--from",
+      "git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.0.0",
+      "colab-video-studio-mcp"
+    ],
+    "env": {
+      "COLAB_VIDEO_MODEL": "{{config.defaultModel}}",
+      "COLAB_VIDEO_SESSION": "{{config.sessionName}}",
+      "COLAB_GPU": "{{config.defaultGpu}}",
+      "COLAB_HIGH_MEM": "{{config.highMem}}",
+      "COLAB_GPU_FALLBACK_ORDER": "{{config.gpuFallbackOrder}}",
+      "COLAB_VIDEO_OUTPUT_DIR": "{{config.outputDir}}",
+      "COLAB_AUTH_MODE": "{{config.authMode}}",
+      "HF_TOKEN": "{{secret.hfToken}}"
+    }
+  },
+  "configSchema": {
+    "defaultModel": {
+      "label": "Default Video Model",
+      "description": "Default open-source video model preset used when `model` is omitted.",
+      "type": "string",
+      "enum": [
+        "wan-2.2-ti2v-5b",
+        "wan-2.2-t2v-14b",
+        "wan-2.2-i2v-14b",
+        "wan-2.1-t2v-1.3b",
+        "wan-2.1-i2v-14b",
+        "ltx-2.5",
+        "hunyuan-video",
+        "cogvideox-1.5-5b",
+        "cogvideox-1.5-5b-i2v",
+        "custom",
+        "demo"
+      ],
+      "required": false,
+      "defaultValue": "wan-2.2-ti2v-5b"
+    },
+    "defaultGpu": {
+      "label": "Default GPU",
+      "description": "Preferred Colab GPU: AUTO (smart capacity fallback A100 -> L4 -> T4), H100, A100, L4, G4, T4, or CPU.",
+      "type": "string",
+      "enum": ["AUTO", "H100", "A100", "L4", "G4", "T4", "CPU"],
+      "required": false,
+      "defaultValue": "AUTO"
+    },
+    "highMem": {
+      "label": "High-RAM Runtime",
+      "description": "Prefer High-RAM Colab runtime (recommended for 5B–22B video models).",
+      "type": "boolean",
+      "required": false,
+      "defaultValue": true
+    },
+    "gpuFallbackOrder": {
+      "label": "AUTO GPU Fallback Order",
+      "description": "Comma-separated GPU:hm fallback list walked on Colab HTTP 503 capacity errors.",
+      "type": "string",
+      "required": false,
+      "defaultValue": "A100:hm,A100,L4:hm,L4,T4:hm"
+    },
+    "sessionName": {
+      "label": "Session Name",
+      "description": "Persistent Colab session name reused to keep downloaded weights warm.",
+      "type": "string",
+      "required": false,
+      "defaultValue": "colab-video-studio"
+    },
+    "outputDir": {
+      "label": "Output Directory",
+      "description": "Local directory where generated MP4 videos are saved.",
+      "type": "string",
+      "required": false,
+      "defaultValue": "~/colab-video-outputs"
+    },
+    "authMode": {
+      "label": "Colab Auth Mode",
+      "description": "Google Colab CLI auth mode: oauth2 (browser sign-in) or adc (gcloud ADC).",
+      "type": "string",
+      "enum": ["oauth2", "adc"],
+      "required": false,
+      "defaultValue": "oauth2"
+    }
+  },
+  "secretsSchema": {
+    "hfToken": {
+      "label": "Hugging Face Token (HF_TOKEN)",
+      "description": "Optional Read Token required only for gated repos such as Lightricks/LTX-2.5 (Wan 2.2/2.1, HunyuanVideo, CogVideoX 1.5 are ungated).",
+      "required": false
+    }
+  },
+  "actions": [
+    {
+      "name": "video_list_models",
+      "description": "List all built-in mainstream open-source video models with repo IDs, capabilities, defaults, and GPU recommendations.",
+      "risk": "read",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    {
+      "name": "video_doctor",
+      "description": "Check Colab CLI, OAuth/ADC login, Compute Units balance, HF_TOKEN, and setup steps.",
+      "risk": "read",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    {
+      "name": "video_sessions",
+      "description": "List all active Google Colab sessions.",
+      "risk": "read",
+      "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+    },
+    {
+      "name": "video_status",
+      "description": "Check Colab session status, Compute Units balance, and optional remote GPU/model cache probe.",
+      "risk": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_name": { "type": "string" },
+          "probe_remote": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "video_start_session",
+      "description": "Provision or reuse a persistent Colab GPU VM (AUTO capacity fallback) and optionally pre-warm a model.",
+      "risk": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_name": { "type": "string" },
+          "gpu": { "type": "string", "enum": ["AUTO", "H100", "A100", "L4", "G4", "T4", "CPU"] },
+          "high_mem": { "type": "boolean" },
+          "model": { "type": "string", "enum": ["wan-2.2-ti2v-5b", "wan-2.2-t2v-14b", "wan-2.2-i2v-14b", "wan-2.1-t2v-1.3b", "wan-2.1-i2v-14b", "ltx-2.5", "hunyuan-video", "cogvideox-1.5-5b", "cogvideox-1.5-5b-i2v", "custom", "demo"] },
+          "model_id": { "type": "string" },
+          "model_dir": { "type": "string" },
+          "offload_mode": { "type": "string", "enum": ["auto", "none", "model_cpu", "sequential_cpu", "disk"] },
+          "quantization": { "type": "string", "enum": ["auto", "none", "fp8-cast", "fp8-scaled-mm", "bnb-4bit", "bnb-8bit"] },
+          "dtype": { "type": "string", "enum": ["auto", "bfloat16", "float16"] },
+          "video_vae": { "type": "string", "enum": ["auto", "conv", "diffusion"] },
+          "warmup": { "type": "boolean" },
+          "force_recreate": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "video_generate",
+      "description": "Generate T2V, I2V, or FLF2V video on Google Colab using Wan 2.2/2.1, LTX-2.5 (+48kHz audio), HunyuanVideo, CogVideoX 1.5, or any custom Diffusers video repo and download the MP4 locally.",
+      "risk": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": { "type": "string", "minLength": 1 },
+          "model": { "type": "string", "enum": ["wan-2.2-ti2v-5b", "wan-2.2-t2v-14b", "wan-2.2-i2v-14b", "wan-2.1-t2v-1.3b", "wan-2.1-i2v-14b", "ltx-2.5", "hunyuan-video", "cogvideox-1.5-5b", "cogvideox-1.5-5b-i2v", "custom", "demo"] },
+          "model_id": { "type": "string" },
+          "model_dir": { "type": "string" },
+          "negative_prompt": { "type": "string" },
+          "ref_image": { "type": "string" },
+          "last_image": { "type": "string" },
+          "image_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+          "enhance_prompt": { "type": "boolean" },
+          "aspect_ratio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"] },
+          "width": { "type": "integer", "minimum": 128 },
+          "height": { "type": "integer", "minimum": 128 },
+          "duration": { "type": "number", "minimum": 0.5 },
+          "num_frames": { "type": "integer", "minimum": 5 },
+          "fps": { "type": "integer", "minimum": 1 },
+          "steps": { "type": "integer", "minimum": 1 },
+          "guidance_scale": { "type": "number", "minimum": 0 },
+          "guidance_scale_2": { "type": "number", "minimum": 0 },
+          "flow_shift": { "type": "number", "minimum": 0.1 },
+          "embedded_guidance_scale": { "type": "number", "minimum": 0 },
+          "use_dynamic_cfg": { "type": "boolean" },
+          "seed": { "type": "integer" },
+          "lora_path": { "type": "string" },
+          "lora_weight_name": { "type": "string" },
+          "lora_scale": { "type": "number", "minimum": 0, "maximum": 2 },
+          "offload_mode": { "type": "string", "enum": ["auto", "none", "model_cpu", "sequential_cpu", "disk"] },
+          "quantization": { "type": "string", "enum": ["auto", "none", "fp8-cast", "fp8-scaled-mm", "bnb-4bit", "bnb-8bit"] },
+          "dtype": { "type": "string", "enum": ["auto", "bfloat16", "float16"] },
+          "video_vae": { "type": "string", "enum": ["auto", "conv", "diffusion"] },
+          "vae_tiling": { "type": "boolean" },
+          "vae_slicing": { "type": "boolean" },
+          "output_dir": { "type": "string" },
+          "output_name": { "type": "string" },
+          "session_name": { "type": "string" },
+          "gpu": { "type": "string", "enum": ["AUTO", "H100", "A100", "L4", "G4", "T4", "CPU"] },
+          "extra_params": { "type": "object" },
+          "reload_model": { "type": "boolean" },
+          "stop_after": { "type": "boolean" }
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "video_restart_kernel",
+      "description": "Restart the remote Colab kernel to clear VRAM and cached models without terminating the VM.",
+      "risk": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "session_name": { "type": "string" } },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "video_stop_session",
+      "description": "Terminate one or all active Colab GPU sessions immediately to stop Compute Units billing.",
+      "risk": "destructive",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_name": { "type": "string" },
+          "stop_all": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "colab-video-studio-mcp"
+version = "1.0.0"
+description = "Universal cross-platform MCP server & CLI for open-source AI video generation on Google Colab GPUs (LTX-2.5, Wan 2.2/2.1, HunyuanVideo, CogVideoX 1.5, and any Diffusers video model)."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+authors = [
+  { name = "Julius", email = "julius@users.noreply.github.com" },
+]
+keywords = [
+  "mcp",
+  "avemo",
+  "google-colab",
+  "video-generation",
+  "ltx-2.5",
+  "wan-2.2",
+  "hunyuan-video",
+  "cogvideox",
+  "diffusers",
+  "t2v",
+  "i2v",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Video",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "google-colab-cli>=0.8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/juliusyolo/colab-video-studio-mcp"
+Repository = "https://github.com/juliusyolo/colab-video-studio-mcp"
+Issues = "https://github.com/juliusyolo/colab-video-studio-mcp/issues"
+
+[project.scripts]
+colab-video-studio-mcp = "colab_video_studio.mcp_server:main"
+colab-video-studio = "colab_video_studio.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/colab_video_studio"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/README.md",
+  "/LICENSE",
+  "/manifest.avemo.json",
+]
