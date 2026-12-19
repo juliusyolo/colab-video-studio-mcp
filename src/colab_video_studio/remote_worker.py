@@ -68,6 +68,7 @@ DIFFUSERS_VIDEO_PIP_DEPS = [
     "hf_xet>=1.0.0",
     "safetensors>=0.4.5",
     "sentencepiece>=0.2.0",
+    "protobuf>=7.36.1",
     "ftfy>=6.2.0",
     "imageio[ffmpeg]>=2.36.0",
     "av>=12.0.0",
@@ -607,12 +608,19 @@ def _run_ltx25(
 def _ensure_diffusers_video(needed_class: Optional[str] = None, need_bnb: bool = False) -> None:
     pkgs_missing = any(
         importlib.util.find_spec(pkg) is None
-        for pkg in ("diffusers", "transformers", "accelerate", "imageio", "ftfy", "sentencepiece", "av")
+        for pkg in ("diffusers", "transformers", "accelerate", "imageio", "ftfy", "sentencepiece", "av", "google.protobuf")
     )
+    if not pkgs_missing:
+        try:
+            pb_ver = _parse_ver_tuple(importlib.metadata.version("protobuf"))
+            if pb_ver < (7, 36, 1):
+                pkgs_missing = True
+        except Exception:
+            pass
     if pkgs_missing:
         print("[colab-video-studio] Installing Diffusers video dependencies...", flush=True)
         _pip_install(DIFFUSERS_VIDEO_PIP_DEPS)
-        _purge_modules(("diffusers", "transformers", "huggingface_hub", "accelerate", "ftfy"))
+        _purge_modules(("diffusers", "transformers", "huggingface_hub", "accelerate", "ftfy", "google.protobuf", "sentencepiece"))
 
     if need_bnb and importlib.util.find_spec("bitsandbytes") is None:
         _pip_install(["bitsandbytes>=0.45.0"])

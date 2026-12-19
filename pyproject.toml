@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "colab-video-studio-mcp"
-version = "1.2.0"
+version = "1.2.1"
 description = "Universal cross-platform MCP server & CLI for open-source AI video generation on Google Colab GPUs (LTX-2.5, Wan 2.2/2.1, HunyuanVideo, CogVideoX 1.5, and any Diffusers video model)."
 readme = "README.md"
 license = "MIT"
