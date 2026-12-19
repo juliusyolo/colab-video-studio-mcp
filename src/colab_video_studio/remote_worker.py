@@ -659,8 +659,35 @@ def _resolve_torch_dtype(dtype_pref: str, runtime: Dict[str, Any]) -> Any:
     return torch.bfloat16
 
 
-def _ensure_disk_headroom(min_free_gb: float = 65.0, keep_substr: str = "") -> None:
-    """Prune oldest Hugging Face hub model caches when Colab VM free disk runs low."""
+def _prune_orphaned_hf_blobs(hub_dir: Path) -> None:
+    """Reclaim unreferenced blobs in huggingface_hub >= 1.x shared hub/blobs/ cache."""
+    shared_blobs = hub_dir / "blobs"
+    if not shared_blobs.is_dir():
+        return
+    referenced: set[str] = set()
+    for repo_dir in hub_dir.glob("models--*"):
+        if not repo_dir.is_dir():
+            continue
+        for root, _dirs, files in os.walk(repo_dir):
+            for fn in files:
+                p = os.path.join(root, fn)
+                try:
+                    if os.path.islink(p):
+                        referenced.add(os.path.realpath(p))
+                except Exception:
+                    continue
+    for root, _dirs, files in os.walk(shared_blobs):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                if os.path.realpath(fp) not in referenced:
+                    os.unlink(fp)
+            except Exception:
+                continue
+
+
+def _ensure_disk_headroom(min_free_gb: float = 85.0, keep_substr: str = "") -> None:
+    """Prune oldest Hugging Face hub model caches (incl. HF 1.x shared hub/blobs) when Colab disk runs low."""
     target = "/content" if os.path.isdir("/content") else "."
     try:
         free_gb = shutil.disk_usage(target).free / (1024**3)
@@ -688,11 +715,18 @@ def _ensure_disk_headroom(min_free_gb: float = 65.0, keep_substr: str = "") -> N
                 flush=True,
             )
             shutil.rmtree(victim, ignore_errors=True)
+            _prune_orphaned_hf_blobs(hub_dir)
             free_gb = shutil.disk_usage(target).free / (1024**3)
             if free_gb >= min_free_gb:
                 break
         except Exception:
             continue
+
+    if free_gb < min_free_gb and hub_dir.is_dir():
+        _prune_orphaned_hf_blobs(hub_dir)
+        xet_dir = hub_dir.parent / "xet"
+        if xet_dir.is_dir():
+            shutil.rmtree(xet_dir, ignore_errors=True)
 
 
 def _apply_video_memory_opts(
@@ -838,7 +872,7 @@ def _load_diffusers_video(
     if cls is None:
         cls = diffusers.DiffusionPipeline
 
-    _ensure_disk_headroom(min_free_gb=65.0, keep_substr=repo_id.replace("/", "--"))
+    _ensure_disk_headroom(min_free_gb=90.0, keep_substr=repo_id.replace("/", "--"))
     print(f"[colab-video-studio] Loading {cls.__name__} from {repo_id} ({torch_dtype})...", flush=True)
     try:
         pipe = cls.from_pretrained(repo_id, **load_kwargs)
