@@ -700,12 +700,16 @@ def _apply_video_memory_opts(
     runtime: Dict[str, Any],
     params: Dict[str, Any],
     model_key: str = "",
+    quant: str = "none",
 ) -> Dict[str, Any]:
     vram = runtime.get("vram_total_gb") or 16.0
     heavy_14b = model_key in {"wan-2.2-t2v-14b", "wan-2.2-i2v-14b", "wan-2.1-i2v-14b", "hunyuan-video"}
+    is_quantized = quant in {"bnb-4bit", "bnb-8bit"}
     offload = str(params.get("offload_mode") or "auto").strip().lower()
     if offload == "auto":
-        if heavy_14b:
+        if is_quantized:
+            offload = "none" if vram >= 75.0 else "model_cpu"
+        elif heavy_14b:
             if vram >= 36.0:
                 offload = "model_cpu"
             else:
@@ -755,7 +759,14 @@ def _load_diffusers_video(
     if not repo_id:
         raise ValueError("`model_id` is required when model='custom'.")
 
+    runtime = _probe_runtime()
+    vram = runtime.get("vram_total_gb") or 16.0
+    heavy_14b = model_key in {"wan-2.2-t2v-14b", "wan-2.2-i2v-14b", "wan-2.1-i2v-14b", "hunyuan-video"}
     quant = str(params.get("quantization") or "auto").strip().lower()
+    if quant == "auto":
+        # Auto-enable NF4 4-bit transformer quantization for 13B/14B models on <=26 GB GPUs (L4/T4)
+        # so they fit in VRAM with model_cpu offload (~15x faster than bf16 sequential_cpu offload).
+        quant = "bnb-4bit" if (heavy_14b and vram <= 26.0) else "none"
     need_bnb = quant in {"bnb-4bit", "bnb-8bit"}
 
     needed_cls: Optional[str] = None
@@ -784,14 +795,34 @@ def _load_diffusers_video(
         load_kwargs["cache_dir"] = str(params["model_dir"])
 
     if need_bnb:
-        from diffusers import BitsAndBytesConfig  # type: ignore
+        try:
+            from diffusers.quantizers import PipelineQuantizationConfig  # type: ignore
 
-        if quant == "bnb-4bit":
-            load_kwargs["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True, bnb_4bit_compute_dtype=torch_dtype
+            q_kwargs: Dict[str, Any] = (
+                {
+                    "load_in_4bit": True,
+                    "bnb_4bit_quant_type": "nf4",
+                    "bnb_4bit_compute_dtype": torch_dtype,
+                }
+                if quant == "bnb-4bit"
+                else {"load_in_8bit": True}
             )
-        else:
-            load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+            comps = (
+                ["transformer", "transformer_2"]
+                if model_key in {"wan-2.2-t2v-14b", "wan-2.2-i2v-14b"}
+                else ["transformer"]
+            )
+            load_kwargs["quantization_config"] = PipelineQuantizationConfig(
+                quant_backend="bitsandbytes_4bit" if quant == "bnb-4bit" else "bitsandbytes_8bit",
+                quant_kwargs=q_kwargs,
+                components_to_quantize=comps,
+            )
+        except Exception as exc:
+            print(
+                f"[colab-video-studio] PipelineQuantizationConfig unavailable ({exc}); proceeding without quantization.",
+                flush=True,
+            )
+            quant = "none"
 
     # Wan models require float32 AutoencoderKLWan for clean artifact-free color decoding
     if family == "wan" and hasattr(diffusers, "AutoencoderKLWan"):
@@ -861,7 +892,7 @@ def _load_diffusers_video(
         if params.get("lora_scale") is not None and hasattr(pipe, "fuse_lora"):
             pipe.fuse_lora(lora_scale=float(params["lora_scale"]))
 
-    profile = _apply_video_memory_opts(pipe, runtime, params, model_key=model_key)
+    profile = _apply_video_memory_opts(pipe, runtime, params, model_key=model_key, quant=quant)
     profile["dtype"] = str(torch_dtype).replace("torch.", "")
     profile["quantization"] = quant
     profile["pipeline_class"] = pipe.__class__.__name__
