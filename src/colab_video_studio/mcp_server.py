@@ -35,7 +35,7 @@ SERVER_INSTRUCTIONS = (
     "4. Always call `video_stop_session` when finished to stop Google Colab Compute Units billing."
 )
 
-_MAX_MCP_WAIT_SECONDS = 24.0
+_MAX_MCP_WAIT_SECONDS = 540.0
 
 
 def _clamp_wait(raw: Any, default: float = 18.0) -> float:
@@ -99,7 +99,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "video_vae": {"type": "string", "enum": ["auto", "conv", "diffusion"]},
                 "warmup": {"type": "boolean"},
                 "force_recreate": {"type": "boolean"},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 24, "description": "Max seconds to wait before returning running job_id (default 18s, prevents 30s MCP timeouts)."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 540, "description": "Max seconds to wait before returning running job_id (default 18s; set up to 540s on hosts supporting long MCP timeouts)."},
             },
             "additionalProperties": False,
         },
@@ -153,7 +153,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "extra_params": {"type": "object", "description": "Additional pipeline-specific keyword arguments forwarded directly to the model."},
                 "reload_model": {"type": "boolean", "description": "Force reloading cached model weights."},
                 "stop_after": {"type": "boolean", "description": "Immediately stop Colab VM after download to stop billing."},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 24, "description": "Max seconds to wait before returning running job_id (default 18s, prevents 30s MCP timeouts)."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 540, "description": "Max seconds to wait before returning running job_id (default 18s; set up to 540s on hosts supporting long MCP timeouts)."},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -167,7 +167,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "description": "Background job ID returned by video_start_session or video_generate. Omit to list recent jobs."},
-                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 24, "description": "Max seconds to wait for completion before returning current status & log_tail (default 18s)."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 540, "description": "Max seconds to wait for completion before returning current status & log_tail (default 18s)."},
             },
             "additionalProperties": False,
         },
