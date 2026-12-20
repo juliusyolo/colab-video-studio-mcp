@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -170,30 +171,67 @@ _CT_TO_EXT = {
 }
 
 
-def _resolve_image_input(value: Optional[str], label: str, tmpdir: Path) -> Optional[Path]:
-    if not value or not str(value).strip():
-        return None
+def _is_remote_public_http_url(value: Optional[str]) -> bool:
+    if not value:
+        return False
     raw = str(value).strip()
+    if not raw.lower().startswith(("http://", "https://")):
+        return False
+    host = (urllib.parse.urlparse(raw).hostname or "").lower()
+    if not host or host in {"localhost"} or host.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _resolve_image_input(value: Optional[str], label: str, tmpdir: Path) -> Tuple[Optional[Path], Optional[str]]:
+    if not value or not str(value).strip():
+        return None, None
+    raw = str(value).strip()
+    if _is_remote_public_http_url(raw):
+        return None, raw
     if raw.lower().startswith(("http://", "https://")):
-        req = urllib.request.Request(raw, headers={"User-Agent": "colab-video-studio/1.2.4"})
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = resp.read()
-                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        except Exception as exc:
-            raise ColabVideoError(f"Failed to download {label} URL: {exc}") from exc
+        last_exc: Optional[Exception] = None
+        data = b""
+        ctype = ""
+        for attempt in range(4):
+            req = urllib.request.Request(raw, headers={"User-Agent": "colab-video-studio/1.2.5"})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = resp.read()
+                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+        if last_exc is not None:
+            raise ColabVideoError(f"Failed to download {label} URL: {last_exc}") from last_exc
         if not data:
             raise ColabVideoError(f"Downloaded {label} URL is empty.")
         ext = Path(urllib.parse.urlparse(raw).path).suffix.lower()
         if ext not in _IMAGE_EXTS:
             ext = _CT_TO_EXT.get(ctype, ".png")
-        dest = tmpdir / f"{label}{ext}"
+        dest = tmpdir / f"{_sanitize_slug(label, 20)}{ext}"
         dest.write_bytes(data)
-        return dest
+        return dest, None
     p = Path(os.path.expanduser(raw)).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"{label} not found: {p}")
-    return p
+    return p, None
 
 
 class ColabVideoClient:
@@ -562,7 +600,7 @@ class ColabVideoClient:
                 timeout=90,
             )
         if need_up:
-            self._run_colab(["upload", "-s", name, str(wp), f"{self.config.remote_root}/worker.py"], timeout=120)
+            self._run_colab(["upload", "-s", name, str(wp), f"{self.config.remote_root}/worker.py"], timeout=120, retry_transient=True)
             st["remote_root"] = self.config.remote_root
             st["worker_sha256"] = whash
             st["synced_at"] = time.time()
@@ -753,8 +791,8 @@ class ColabVideoClient:
         t0 = time.time()
         with tempfile.TemporaryDirectory(prefix="colab_video_refs_") as ref_tmp:
             ref_tmp_p = Path(ref_tmp)
-            ref_p = _resolve_image_input(ref_image, "Reference image", ref_tmp_p)
-            last_p = _resolve_image_input(last_image, "Last-frame image", ref_tmp_p)
+            ref_p, ref_url = _resolve_image_input(ref_image, "Reference image", ref_tmp_p)
+            last_p, last_url = _resolve_image_input(last_image, "Last-frame image", ref_tmp_p)
             with self._session_lock(name):
                 recreated = False
                 if not self.session_exists(name):
@@ -778,11 +816,11 @@ class ColabVideoClient:
                     try:
                         if not recreated and attempt == 0:
                             self._ensure_worker(name, force=False)
-                        r_ref = None
+                        r_ref = ref_url
                         if ref_p:
                             r_ref = f"{self.config.remote_root}/inputs/ref_{jid}{ref_p.suffix or '.png'}"
                             self._run_colab(["upload", "-s", name, str(ref_p), r_ref], timeout=120, retry_transient=True)
-                        r_last = None
+                        r_last = last_url
                         if last_p:
                             r_last = f"{self.config.remote_root}/inputs/last_{jid}{last_p.suffix or '.png'}"
                             self._run_colab(["upload", "-s", name, str(last_p), r_last], timeout=120, retry_transient=True)

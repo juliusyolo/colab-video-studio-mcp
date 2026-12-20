@@ -24,6 +24,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1135,6 +1137,52 @@ def _get_or_load(
     return bundle, False
 
 
+def _materialize_remote_url(value: Optional[str], label: str, jid: str) -> Optional[str]:
+    if not value or not str(value).strip():
+        return None
+    raw = str(value).strip()
+    if not raw.lower().startswith(("http://", "https://")):
+        return raw
+    root = os.environ.get("COLAB_VIDEO_REMOTE_ROOT") or "/content/colab_video_studio_worker"
+    in_dir = Path(root) / "inputs"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    ct_map = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/webp": ".webp",
+        "image/bmp": ".bmp",
+        "image/tiff": ".tiff",
+    }
+    valid_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
+    last_exc: Optional[Exception] = None
+    data = b""
+    ctype = ""
+    for attempt in range(4):
+        req = urllib.request.Request(raw, headers={"User-Agent": "colab-video-studio/1.2.5"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = resp.read()
+                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 3:
+                time.sleep(1.5 * (attempt + 1))
+    if last_exc is not None:
+        raise RuntimeError(f"Colab worker failed to download {label} URL: {last_exc}") from last_exc
+    if not data:
+        raise RuntimeError(f"Colab worker downloaded empty {label} URL.")
+    ext = Path(urllib.parse.urlparse(raw).path).suffix.lower()
+    if ext not in valid_exts:
+        ext = ct_map.get(ctype, ".png")
+    dest = in_dir / f"{label}_{jid}{ext}"
+    dest.write_bytes(data)
+    print(f"[colab-video-studio] Downloaded {label} directly on Colab ({len(data)} bytes) -> {dest}", flush=True)
+    return str(dest)
+
+
 def run_job(job: Dict[str, Any]) -> Dict[str, Any]:
     t0 = time.time()
     action = str(job.get("action", "generate"))
@@ -1172,8 +1220,11 @@ def run_job(job: Dict[str, Any]) -> Dict[str, Any]:
             "runtime": _probe_runtime(),
         }
 
+    jid = str(job.get("job_id") or "job")
     prompt = str(job.get("prompt") or "")
     output_path = str(job["output_path"])
+    ref_image_path = _materialize_remote_url(ref_image_path, "ref", jid)
+    last_image_path = _materialize_remote_url(last_image_path, "last", jid)
     if ref_image_path and not os.path.isfile(ref_image_path):
         raise FileNotFoundError(f"Uploaded reference image not found on VM: {ref_image_path}")
     if last_image_path and not os.path.isfile(last_image_path):
