@@ -12,6 +12,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -155,6 +157,43 @@ def _redact_args(args: List[str]) -> str:
 def _match_any(text: str, patterns: Tuple[str, ...]) -> bool:
     low = text.lower()
     return any(p in low for p in patterns)
+
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
+_CT_TO_EXT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+}
+
+
+def _resolve_image_input(value: Optional[str], label: str, tmpdir: Path) -> Optional[Path]:
+    if not value or not str(value).strip():
+        return None
+    raw = str(value).strip()
+    if raw.lower().startswith(("http://", "https://")):
+        req = urllib.request.Request(raw, headers={"User-Agent": "colab-video-studio/1.2.4"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = resp.read()
+                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        except Exception as exc:
+            raise ColabVideoError(f"Failed to download {label} URL: {exc}") from exc
+        if not data:
+            raise ColabVideoError(f"Downloaded {label} URL is empty.")
+        ext = Path(urllib.parse.urlparse(raw).path).suffix.lower()
+        if ext not in _IMAGE_EXTS:
+            ext = _CT_TO_EXT.get(ctype, ".png")
+        dest = tmpdir / f"{label}{ext}"
+        dest.write_bytes(data)
+        return dest
+    p = Path(os.path.expanduser(raw)).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"{label} not found: {p}")
+    return p
 
 
 class ColabVideoClient:
@@ -686,12 +725,6 @@ class ColabVideoClient:
             raise ValueError("`prompt` must be a non-empty string.")
 
         cmodel = normalize_video_model(model) if model is not None else self.config.default_model
-        ref_p = Path(os.path.expanduser(ref_image)).resolve() if ref_image else None
-        if ref_p and not ref_p.is_file():
-            raise FileNotFoundError(f"Reference image not found: {ref_p}")
-        last_p = Path(os.path.expanduser(last_image)).resolve() if last_image else None
-        if last_p and not last_p.is_file():
-            raise FileNotFoundError(f"Last-frame image not found: {last_p}")
 
         name = session_name or self.config.session_name
         cgpu = normalize_gpu(gpu) if gpu is not None else self.config.gpu
@@ -718,90 +751,94 @@ class ColabVideoClient:
             merged.update(params)
 
         t0 = time.time()
-        with self._session_lock(name):
-            recreated = False
-            if not self.session_exists(name):
-                if not allow_auto:
-                    raise ColabVideoError(f"Session '{name}' is not active and auto_start is disabled.")
-                self._start_unlocked(
-                    name=name,
-                    gpu=cgpu,
-                    tpu=self.config.tpu,
-                    high_mem=self.config.high_mem,
-                    warmup=False,
-                    model=cmodel,
-                    params=merged,
-                    force_recreate=False,
-                )
-                recreated = True
-
-            remote_res: Optional[Dict[str, Any]] = None
-            last_err: Optional[Exception] = None
-            for attempt in range(2):
-                try:
-                    if not recreated and attempt == 0:
-                        self._ensure_worker(name, force=False)
-                    r_ref = None
-                    if ref_p:
-                        r_ref = f"{self.config.remote_root}/inputs/ref_{jid}{ref_p.suffix or '.png'}"
-                        self._run_colab(["upload", "-s", name, str(ref_p), r_ref], timeout=120, retry_transient=True)
-                    r_last = None
-                    if last_p:
-                        r_last = f"{self.config.remote_root}/inputs/last_{jid}{last_p.suffix or '.png'}"
-                        self._run_colab(["upload", "-s", name, str(last_p), r_last], timeout=120, retry_transient=True)
-
-                    remote_res = self._execute_worker(
-                        name,
-                        {
-                            "action": "generate",
-                            "job_id": jid,
-                            "model": cmodel,
-                            "prompt": prompt,
-                            "ref_image_path": r_ref,
-                            "last_image_path": r_last,
-                            "output_path": remote_out,
-                            "params": merged,
-                            "reload_model": reload_model,
-                        },
-                        wall_timeout=self.config.job_wall_timeout,
+        with tempfile.TemporaryDirectory(prefix="colab_video_refs_") as ref_tmp:
+            ref_tmp_p = Path(ref_tmp)
+            ref_p = _resolve_image_input(ref_image, "Reference image", ref_tmp_p)
+            last_p = _resolve_image_input(last_image, "Last-frame image", ref_tmp_p)
+            with self._session_lock(name):
+                recreated = False
+                if not self.session_exists(name):
+                    if not allow_auto:
+                        raise ColabVideoError(f"Session '{name}' is not active and auto_start is disabled.")
+                    self._start_unlocked(
+                        name=name,
+                        gpu=cgpu,
+                        tpu=self.config.tpu,
+                        high_mem=self.config.high_mem,
+                        warmup=False,
+                        model=cmodel,
+                        params=merged,
+                        force_recreate=False,
                     )
-                    break
-                except ColabVideoError as exc:
-                    last_err = exc
-                    is_worker = str(exc).startswith("Remote video worker error:")
-                    if (
-                        attempt == 0
-                        and allow_auto
-                        and not is_worker
-                        and _match_any(f"{exc}\n{exc.stdout}\n{exc.stderr}", _STALE_PATTERNS)
-                    ):
-                        self._start_unlocked(
-                            name=name,
-                            gpu=cgpu,
-                            tpu=self.config.tpu,
-                            high_mem=self.config.high_mem,
-                            warmup=False,
-                            model=cmodel,
-                            params=merged,
-                            force_recreate=True,
+                    recreated = True
+
+                remote_res: Optional[Dict[str, Any]] = None
+                last_err: Optional[Exception] = None
+                for attempt in range(2):
+                    try:
+                        if not recreated and attempt == 0:
+                            self._ensure_worker(name, force=False)
+                        r_ref = None
+                        if ref_p:
+                            r_ref = f"{self.config.remote_root}/inputs/ref_{jid}{ref_p.suffix or '.png'}"
+                            self._run_colab(["upload", "-s", name, str(ref_p), r_ref], timeout=120, retry_transient=True)
+                        r_last = None
+                        if last_p:
+                            r_last = f"{self.config.remote_root}/inputs/last_{jid}{last_p.suffix or '.png'}"
+                            self._run_colab(["upload", "-s", name, str(last_p), r_last], timeout=120, retry_transient=True)
+
+                        remote_res = self._execute_worker(
+                            name,
+                            {
+                                "action": "generate",
+                                "job_id": jid,
+                                "model": cmodel,
+                                "prompt": prompt,
+                                "ref_image_path": r_ref,
+                                "last_image_path": r_last,
+                                "output_path": remote_out,
+                                "params": merged,
+                                "reload_model": reload_model,
+                            },
+                            wall_timeout=self.config.job_wall_timeout,
                         )
-                        recreated = True
-                        continue
-                    raise
+                        break
+                    except ColabVideoError as exc:
+                        last_err = exc
+                        is_worker = str(exc).startswith("Remote video worker error:")
+                        if (
+                            attempt == 0
+                            and allow_auto
+                            and not is_worker
+                            and _match_any(f"{exc}\n{exc.stdout}\n{exc.stderr}", _STALE_PATTERNS)
+                        ):
+                            self._start_unlocked(
+                                name=name,
+                                gpu=cgpu,
+                                tpu=self.config.tpu,
+                                high_mem=self.config.high_mem,
+                                warmup=False,
+                                model=cmodel,
+                                params=merged,
+                                force_recreate=True,
+                            )
+                            recreated = True
+                            continue
+                        raise
 
-            if remote_res is None:
-                raise last_err or ColabVideoError("Video generation failed unexpectedly.")
+                if remote_res is None:
+                    raise last_err or ColabVideoError("Video generation failed unexpectedly.")
 
-            actual_remote = str(remote_res.get("output_path") or remote_out)
-            self._run_colab(["download", "-s", name, actual_remote, str(local_out)], timeout=300, retry_transient=True)
-            if not local_out.is_file() or local_out.stat().st_size == 0:
-                raise ColabVideoError(f"Downloaded video is missing or empty: {local_out}")
+                actual_remote = str(remote_res.get("output_path") or remote_out)
+                self._run_colab(["download", "-s", name, actual_remote, str(local_out)], timeout=300, retry_transient=True)
+                if not local_out.is_file() or local_out.stat().st_size == 0:
+                    raise ColabVideoError(f"Downloaded video is missing or empty: {local_out}")
 
-            stopped = False
-            if stop_after:
-                self._run_colab(["stop", "-s", name], check=False, timeout=60)
-                self._clear_sync(name)
-                stopped = True
+                stopped = False
+                if stop_after:
+                    self._run_colab(["stop", "-s", name], check=False, timeout=60)
+                    self._clear_sync(name)
+                    stopped = True
 
         return {
             "ok": True,

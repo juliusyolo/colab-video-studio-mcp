@@ -265,6 +265,45 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(body2["status"], "completed")
         self.assertTrue(Path(body2["output_path"]).is_file())
 
+    def test_ref_image_http_url_download(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
+            b"\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png_bytes)))
+                self.end_headers()
+                self.wfile.write(png_bytes)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        httpd = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            res = self.client.generate(
+                prompt="URL ref test",
+                model="demo",
+                ref_image=f"http://127.0.0.1:{port}/signed-frame?sig=abc",
+                params={"duration": 1.0},
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["remote_metadata"]["mode"], "i2v")
+            self.assertTrue(Path(res["output_path"]).is_file())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
