@@ -28,11 +28,14 @@ SERVER_INSTRUCTIONS = (
     "- Tencent HunyuanVideo (`hunyuan-video`)\n"
     "- Zhipu CogVideoX 1.5 (`cogvideox-1.5-5b`, `cogvideox-1.5-5b-i2v`)\n"
     "- Any custom Diffusers video repo via `model='custom'` + `model_id`.\n\n"
+    "Built-in v1.3.0 One-Stop Post-Processing & Multi-Shot Batch:\n"
+    "- Enable `upscale_2x` (or `upscale_scale` + `upscale_model`: Real-ESRGAN x2/x4/anime via spandrel), `rife_2x` (or `rife_multiplier`/`rife_target_fps`: RIFE v4.25 optical-flow interpolation preserving audio), `qc_strip` (automatic 6-frame motion QC PNG), and `save_last_frame` directly inside the SAME Colab VM with zero extra hops.\n"
+    "- Use `video_generate_batch` to render an entire multi-shot storyboard sequentially on one warm VM with automatic WebSocket disconnect self-healing, optional `chain_last_frame`, automatic QC strips, `batch_manifest.json`, and `stop_after=true` auto-shutdown.\n\n"
     "Workflow:\n"
     "1. Call `video_list_models` to inspect available models, VRAM tiers, and defaults, or `video_doctor` to check Colab auth & CU balance.\n"
-    "2. Call `video_generate` (or `video_start_session`) with `prompt` and model params. Long operations run in a detached background job and return early within `wait_seconds` (default 18s) with `job_id` so MCP client timeouts are never exceeded.\n"
+    "2. Call `video_generate`, `video_generate_batch`, or `video_start_session`. Long operations run in a detached background job and return early within `wait_seconds` (default 18s) with `job_id` so MCP client timeouts are never exceeded.\n"
     "3. If `status == 'running'`, poll `video_job_status(job_id=..., wait_seconds=20)` until `status == 'completed'`.\n"
-    "4. Always call `video_stop_session` when finished to stop Google Colab Compute Units billing."
+    "4. Always call `video_stop_session` (or pass `stop_after=true`) when finished to stop Google Colab Compute Units billing."
 )
 
 _MAX_MCP_WAIT_SECONDS = 540.0
@@ -48,6 +51,59 @@ def _clamp_wait(raw: Any, default: float = 18.0) -> float:
 
 _MODEL_ENUM = list(VALID_VIDEO_MODELS)
 _GPU_ENUM = ["AUTO", "H100", "A100", "L4", "G4", "T4", "CPU"]
+_UPSCALE_MODEL_ENUM = ["realesrgan-x2", "realesrgan-x4", "realesrgan-anime"]
+
+_POST_PROCESS_PROPS: Dict[str, Any] = {
+    "upscale_2x": {"type": "boolean", "description": "Shortcut to run in-VM 2x Real-ESRGAN spatial super-resolution (audio-preserving) right after generation."},
+    "upscale_scale": {"type": "number", "minimum": 1.0, "maximum": 4.0, "description": "Custom in-VM Real-ESRGAN upscale factor (e.g. 1.5, 2.0, 3.0, 4.0; >1.0 enables upscaling)."},
+    "upscale_model": {"type": "string", "enum": _UPSCALE_MODEL_ENUM, "description": "Real-ESRGAN weight preset via spandrel (auto-picks realesrgan-x2 for <=2.2x, realesrgan-x4 otherwise)."},
+    "upscale_tile_size": {"type": "integer", "minimum": 256, "maximum": 1024, "description": "Tile size for tiled GPU super-resolution (default 512)."},
+    "rife_2x": {"type": "boolean", "description": "Shortcut to run in-VM RIFE v4.25 2x optical-flow frame interpolation (e.g. 16fps -> 32fps, audio-preserving) right after generation."},
+    "rife_multiplier": {"type": "number", "minimum": 1.0, "maximum": 8.0, "description": "In-VM RIFE v4.25 frame-rate multiplier (e.g. 2.0, 4.0; >1.0 enables RIFE)."},
+    "rife_target_fps": {"type": "number", "minimum": 1.0, "maximum": 120.0, "description": "Explicit target FPS for in-VM RIFE v4.25 interpolation (e.g. 30, 32, 60; overrides rife_multiplier)."},
+    "post_crf": {"type": "integer", "minimum": 0, "maximum": 51, "description": "H.264 CRF quality for in-VM upscale/RIFE encoding (default 17)."},
+    "qc_strip": {"type": "boolean", "description": "Generate and download a timestamped motion QC contact sheet PNG (<stem>_qc.png) alongside the MP4."},
+    "qc_frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "Number of evenly sampled frames in the QC contact sheet (default 6)."},
+    "save_last_frame": {"type": "boolean", "description": "Extract and download the final RGB frame PNG (<stem>_last_frame.png) for seamless next-shot chaining."},
+}
+
+_BATCH_SHOT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "prompt": {"type": "string", "minLength": 1, "description": "Shot visual, camera motion, and (for LTX-2.5) audio prompt."},
+        "shot_id": {"type": "string", "description": "Optional shot identifier used for logging and default filename (e.g. 'shot_00')."},
+        "name": {"type": "string", "description": "Alias for shot_id."},
+        "output_name": {"type": "string", "description": "Optional explicit MP4 filename for this shot."},
+        "model": {"type": "string", "enum": _MODEL_ENUM},
+        "model_id": {"type": "string"},
+        "negative_prompt": {"type": "string"},
+        "ref_image": {"type": "string", "description": "Optional local path or http(s) URL to first-frame image (overrides chain_last_frame for this shot)."},
+        "last_image": {"type": "string", "description": "Optional local path or http(s) URL to end-frame image (FLF2V)."},
+        "image_strength": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "enhance_prompt": {"type": "boolean"},
+        "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"]},
+        "width": {"type": "integer", "minimum": 128},
+        "height": {"type": "integer", "minimum": 128},
+        "duration": {"type": "number", "minimum": 0.5},
+        "num_frames": {"type": "integer", "minimum": 5},
+        "fps": {"type": "integer", "minimum": 1},
+        "steps": {"type": "integer", "minimum": 1},
+        "guidance_scale": {"type": "number", "minimum": 0.0},
+        "guidance_scale_2": {"type": "number", "minimum": 0.0},
+        "flow_shift": {"type": "number", "minimum": 0.1},
+        "embedded_guidance_scale": {"type": "number", "minimum": 0.0},
+        "use_dynamic_cfg": {"type": "boolean"},
+        "seed": {"type": "integer"},
+        "lora_path": {"type": "string"},
+        "lora_weight_name": {"type": "string"},
+        "lora_scale": {"type": "number", "minimum": 0.0, "maximum": 2.0},
+        "extra_params": {"type": "object"},
+        "reload_model": {"type": "boolean"},
+        **_POST_PROCESS_PROPS,
+    },
+    "required": ["prompt"],
+    "additionalProperties": False,
+}
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
@@ -110,7 +166,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Generate a video (T2V, I2V, or First-Last-Frame FLF2V) on Google Colab using any built-in mainstream "
             "open-source video model (Wan 2.2/2.1, LTX-2.5 with 48kHz audio, HunyuanVideo, CogVideoX 1.5, or custom HF repo) "
-            "and download the MP4 locally."
+            "with optional in-VM Real-ESRGAN upscaling, RIFE v4.25 frame interpolation, automatic 6-frame QC strip, and last-frame extraction."
         ),
         "inputSchema": {
             "type": "object",
@@ -146,12 +202,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "video_vae": {"type": "string", "enum": ["auto", "conv", "diffusion"], "description": "LTX-2.5 video VAE variant."},
                 "vae_tiling": {"type": "boolean", "description": "Enable VAE spatial/temporal tiling to reduce peak VRAM."},
                 "vae_slicing": {"type": "boolean", "description": "Enable VAE slicing to reduce peak VRAM."},
+                **_POST_PROCESS_PROPS,
                 "output_dir": {"type": "string", "description": "Local output directory override."},
                 "output_name": {"type": "string", "description": "Optional output MP4 filename."},
                 "session_name": {"type": "string", "description": "Optional Colab session name."},
                 "gpu": {"type": "string", "enum": _GPU_ENUM, "description": "GPU type to request if auto-starting."},
                 "extra_params": {"type": "object", "description": "Additional pipeline-specific keyword arguments forwarded directly to the model."},
                 "reload_model": {"type": "boolean", "description": "Force reloading cached model weights."},
+                "max_session_retries": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Automatic Colab VM recreation retries if the Jupyter WebSocket drops mid-run (default 1)."},
                 "stop_after": {"type": "boolean", "description": "Immediately stop Colab VM after download to stop billing."},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 540, "description": "Max seconds to wait before returning running job_id (default 18s; set up to 540s on hosts supporting long MCP timeouts)."},
             },
@@ -161,8 +219,70 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "annotations": {"readOnlyHint": False},
     },
     {
+        "name": "video_generate_batch",
+        "description": (
+            "Generate a multi-shot storyboard batch (up to 32 shots) on a single warm Google Colab GPU VM with "
+            "optional in-VM Real-ESRGAN upscaling + RIFE v4.25 frame interpolation, automatic 6-frame QC strips, "
+            "optional last-frame chaining (`chain_last_frame`), automatic Colab WebSocket disconnect self-healing, "
+            "incremental `batch_manifest.json`, and automatic session shutdown (`stop_after=true` by default)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "shots": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": _BATCH_SHOT_SCHEMA,
+                    "description": "Ordered list of shots to generate sequentially on the warm Colab VM.",
+                },
+                "model": {"type": "string", "enum": _MODEL_ENUM, "description": "Default video model preset for all shots unless overridden per shot."},
+                "model_id": {"type": "string"},
+                "model_dir": {"type": "string"},
+                "negative_prompt": {"type": "string"},
+                "image_strength": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "enhance_prompt": {"type": "boolean"},
+                "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"]},
+                "width": {"type": "integer", "minimum": 128},
+                "height": {"type": "integer", "minimum": 128},
+                "duration": {"type": "number", "minimum": 0.5},
+                "num_frames": {"type": "integer", "minimum": 5},
+                "fps": {"type": "integer", "minimum": 1},
+                "steps": {"type": "integer", "minimum": 1},
+                "guidance_scale": {"type": "number", "minimum": 0.0},
+                "guidance_scale_2": {"type": "number", "minimum": 0.0},
+                "flow_shift": {"type": "number", "minimum": 0.1},
+                "embedded_guidance_scale": {"type": "number", "minimum": 0.0},
+                "use_dynamic_cfg": {"type": "boolean"},
+                "seed": {"type": "integer", "description": "Optional base deterministic seed (auto-incremented +idx for shots without an explicit seed)."},
+                "lora_path": {"type": "string"},
+                "lora_weight_name": {"type": "string"},
+                "lora_scale": {"type": "number", "minimum": 0.0, "maximum": 2.0},
+                "offload_mode": {"type": "string", "enum": ["auto", "none", "model_cpu", "sequential_cpu", "disk"]},
+                "quantization": {"type": "string", "enum": ["auto", "none", "fp8-cast", "fp8-scaled-mm", "bnb-4bit", "bnb-8bit"]},
+                "dtype": {"type": "string", "enum": ["auto", "bfloat16", "float16"]},
+                "video_vae": {"type": "string", "enum": ["auto", "conv", "diffusion"]},
+                "vae_tiling": {"type": "boolean"},
+                "vae_slicing": {"type": "boolean"},
+                **_POST_PROCESS_PROPS,
+                "output_dir": {"type": "string", "description": "Local output directory for all MP4s, QC PNGs, and batch_manifest.json."},
+                "session_name": {"type": "string"},
+                "gpu": {"type": "string", "enum": _GPU_ENUM},
+                "extra_params": {"type": "object"},
+                "chain_last_frame": {"type": "boolean", "description": "Automatically feed shot i-1's extracted final frame as ref_image into shot i when shot i has no explicit ref_image (default false)."},
+                "continue_on_error": {"type": "boolean", "description": "Continue remaining shots if one shot fails with a non-recoverable error (default true)."},
+                "max_session_retries": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Automatic Colab VM recreation retries per shot on dropped WebSocket/session errors (default 2)."},
+                "stop_after": {"type": "boolean", "description": "Automatically stop the Colab GPU VM when the batch finishes or exits (default true to prevent idle CU burn)."},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 540, "description": "Max seconds to wait before returning running job_id (default 18s)."},
+            },
+            "required": ["shots"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False},
+    },
+    {
         "name": "video_job_status",
-        "description": "Poll a running background video_start_session or video_generate job (waiting up to wait_seconds) or list recent jobs if job_id is omitted.",
+        "description": "Poll a running background video_start_session, video_generate, or video_generate_batch job (waiting up to wait_seconds) or list recent jobs if job_id is omitted.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -215,6 +335,9 @@ _GEN_PARAM_KEYS = (
     "guidance_scale", "guidance_scale_2", "flow_shift", "embedded_guidance_scale",
     "use_dynamic_cfg", "seed", "lora_path", "lora_weight_name", "lora_scale",
     "offload_mode", "quantization", "dtype", "video_vae", "vae_tiling", "vae_slicing",
+    "upscale_2x", "upscale_scale", "upscale_model", "upscale_tile_size",
+    "rife_2x", "rife_multiplier", "rife_target_fps", "post_crf",
+    "qc_strip", "qc_frames", "save_last_frame",
     "extra_params",
 )
 
@@ -285,7 +408,35 @@ class VideoStudioMcpServer:
                         "gpu": arguments.get("gpu"),
                         "params": params,
                         "reload_model": bool(arguments.get("reload_model", False)),
+                        "max_session_retries": int(arguments.get("max_session_retries", 1)),
                         "stop_after": bool(arguments.get("stop_after", False)),
+                    },
+                    wait_seconds=_clamp_wait(arguments.get("wait_seconds"), default=18.0),
+                )
+                return self._ok(res, is_error=not res.get("ok", False))
+            if name == "video_generate_batch":
+                shots = arguments.get("shots")
+                if not isinstance(shots, list) or not shots:
+                    return self._err("Missing required non-empty array parameter: shots")
+                shared = {
+                    k: arguments[k]
+                    for k in _GEN_PARAM_KEYS
+                    if k in arguments and arguments[k] is not None
+                }
+                res = start_background_job(
+                    self.client.config,
+                    action="generate_batch",
+                    kwargs={
+                        "shots": shots,
+                        "model": arguments.get("model"),
+                        "output_dir": arguments.get("output_dir"),
+                        "session_name": arguments.get("session_name"),
+                        "gpu": arguments.get("gpu"),
+                        "shared_params": shared,
+                        "chain_last_frame": bool(arguments.get("chain_last_frame", False)),
+                        "continue_on_error": bool(arguments.get("continue_on_error", True)),
+                        "max_session_retries": int(arguments.get("max_session_retries", 2)),
+                        "stop_after": bool(arguments.get("stop_after", True)),
                     },
                     wait_seconds=_clamp_wait(arguments.get("wait_seconds"), default=18.0),
                 )

@@ -12,22 +12,27 @@ Supports mainstream open-source video models:
 from __future__ import annotations
 
 import builtins
+import gc
 import importlib
 import importlib.metadata
 import importlib.util
 import inspect
 import json
+import math
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 RESULT_SENTINEL = "__COLAB_VIDEO_STUDIO_RESULT_JSON__:"
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
@@ -235,6 +240,31 @@ _ASPECT_RATIOS: Dict[str, Tuple[int, int]] = {
     "2:3": (2, 3),
 }
 
+POST_SR_SPECS: Dict[str, Dict[str, Any]] = {
+    "realesrgan-x2": {
+        "native_scale": 2,
+        "weight_filename": "RealESRGAN_x2plus.pth",
+        "weight_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
+    },
+    "realesrgan-x4": {
+        "native_scale": 4,
+        "weight_filename": "RealESRGAN_x4plus.pth",
+        "weight_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+    },
+    "realesrgan-anime": {
+        "native_scale": 4,
+        "weight_filename": "RealESRGAN_x4plus_anime_6B.pth",
+        "weight_url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth",
+    },
+}
+
+RIFE_V425_SPEC: Dict[str, str] = {
+    "weight_filename": "flownet_v4.25.pkl",
+    "weight_url": "https://github.com/HolyWu/vs-rife/releases/download/model/flownet_v4.25.pkl",
+    "hf_fallback_repo": "Upsampler/rife-4-25",
+    "hf_fallback_file": "flownet.pkl",
+}
+
 
 def _get_cache() -> Dict[str, Any]:
     cache = getattr(builtins, "__colab_video_studio_cache__", None)
@@ -244,12 +274,21 @@ def _get_cache() -> Dict[str, Any]:
     return cache
 
 
+def _get_post_cache() -> Dict[str, Any]:
+    """Separate lightweight cache for Real-ESRGAN / RIFE so post-processing never evicts 14B/22B video models."""
+    cache = getattr(builtins, "__colab_video_studio_post_cache__", None)
+    if cache is None:
+        cache = {}
+        setattr(builtins, "__colab_video_studio_post_cache__", cache)
+    return cache
+
+
 def clear_model_cache() -> None:
     cache = _get_cache()
     cache.clear()
+    post_cache = _get_post_cache()
+    post_cache.clear()
     try:
-        import gc
-
         gc.collect()
         import torch  # type: ignore
 
@@ -1159,7 +1198,7 @@ def _materialize_remote_url(value: Optional[str], label: str, jid: str) -> Optio
     data = b""
     ctype = ""
     for attempt in range(4):
-        req = urllib.request.Request(raw, headers={"User-Agent": "colab-video-studio/1.2.5"})
+        req = urllib.request.Request(raw, headers={"User-Agent": "colab-video-studio/1.3.0"})
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
                 data = resp.read()
@@ -1181,6 +1220,1066 @@ def _materialize_remote_url(value: Optional[str], label: str, jid: str) -> Optio
     dest.write_bytes(data)
     print(f"[colab-video-studio] Downloaded {label} directly on Colab ({len(data)} bytes) -> {dest}", flush=True)
     return str(dest)
+
+
+# =============================================================================
+# In-VM Post-Processing: Real-ESRGAN (spandrel), RIFE v4.25, QC Strip & Last Frame
+# =============================================================================
+def _remote_weights_dir() -> Path:
+    root = os.environ.get("COLAB_VIDEO_REMOTE_ROOT") or "/content/colab_video_studio_worker"
+    d = Path(root) / "weights"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _pip_install_keep_core(packages: List[str]) -> None:
+    """Install lightweight post-processing deps without touching installed torch/transformers/diffusers."""
+    lines: List[str] = []
+    for pkg in ("torch", "torchvision", "torchaudio", "transformers", "diffusers", "accelerate", "huggingface-hub", "numpy"):
+        try:
+            ver = importlib.metadata.version(pkg)
+            if ver:
+                lines.append(f"{pkg}=={ver}")
+        except Exception:
+            continue
+    constraints_path: Optional[str] = None
+    extra: List[str] = []
+    if lines:
+        fd, constraints_path = tempfile.mkstemp(prefix="video_post_constraints_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        extra = ["-c", constraints_path]
+
+    uv_bin = shutil.which("uv")
+    try:
+        cmd = (
+            [uv_bin, "pip", "install", "--python", sys.executable, "--quiet"] + extra + packages
+            if uv_bin
+            else [sys.executable, "-m", "pip", "install", "-q"] + extra + packages
+        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 and constraints_path:
+            # Fallback to --no-deps for pure-PyTorch helpers like spandrel so core stack stays untouched
+            cmd2 = (
+                [uv_bin, "pip", "install", "--python", sys.executable, "--quiet", "--no-deps"] + packages
+                if uv_bin
+                else [sys.executable, "-m", "pip", "install", "-q", "--no-deps"] + packages
+            )
+            proc = subprocess.run(cmd2, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Post-processing package install failed:\n{proc.stderr[-1000:]}")
+    finally:
+        if constraints_path:
+            try:
+                os.unlink(constraints_path)
+            except OSError:
+                pass
+    importlib.invalidate_caches()
+
+
+def _download_weight(url: str, dest: Path, label: str) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 1024:
+        return dest
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    print(f"[colab-video-studio] Downloading {url} -> {dest}", flush=True)
+    with _Heartbeat(label, interval_sec=15.0):
+        req = urllib.request.Request(url, headers={"User-Agent": "colab-video-studio/1.3.0"})
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as fh:
+            shutil.copyfileobj(resp, fh, length=1024 * 1024)
+    if not tmp.is_file() or tmp.stat().st_size < 1024:
+        raise RuntimeError(f"Downloaded weight file is empty: {url}")
+    os.replace(tmp, dest)
+    return dest
+
+
+def _probe_video_info(video_path: str) -> Dict[str, Any]:
+    info: Dict[str, Any] = {
+        "width": 0,
+        "height": 0,
+        "fps": 24.0,
+        "frame_count": 0,
+        "duration": 0.0,
+        "has_audio": False,
+    }
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", video_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            try:
+                data = json.loads(proc.stdout)
+                for st in data.get("streams") or []:
+                    if st.get("codec_type") == "video" and not info["width"]:
+                        info["width"] = int(st.get("width") or 0)
+                        info["height"] = int(st.get("height") or 0)
+                        rate = str(st.get("r_frame_rate") or st.get("avg_frame_rate") or "24/1")
+                        if "/" in rate:
+                            n, d = rate.split("/", 1)
+                            info["fps"] = float(n) / max(1.0, float(d))
+                        else:
+                            info["fps"] = float(rate)
+                        if st.get("nb_frames") and str(st["nb_frames"]).isdigit():
+                            info["frame_count"] = int(st["nb_frames"])
+                    elif st.get("codec_type") == "audio":
+                        info["has_audio"] = True
+                fmt = data.get("format") or {}
+                if fmt.get("duration"):
+                    info["duration"] = float(fmt["duration"])
+            except Exception:
+                pass
+    if info["width"] == 0:
+        try:
+            import cv2  # type: ignore
+
+            cap = cv2.VideoCapture(video_path)
+            if cap.isOpened():
+                info["width"] = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                info["height"] = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+                info["fps"] = fps if fps > 0 else 24.0
+                info["frame_count"] = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                cap.release()
+        except Exception:
+            pass
+    if info["duration"] <= 0 and info["frame_count"] > 0 and info["fps"] > 0:
+        info["duration"] = info["frame_count"] / info["fps"]
+    return info
+
+
+def _encode_frames_to_mp4(
+    frame_iter: Iterator[Any],
+    width: int,
+    height: int,
+    fps: float,
+    output_path: str,
+    *,
+    crf: int = 17,
+    audio_source: Optional[str] = None,
+) -> Tuple[str, int, int, int]:
+    """Stream RGB uint8 numpy frames directly into ffmpeg H.264 MP4 while preserving original audio."""
+    import numpy as np  # type: ignore
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("`ffmpeg` is required to encode post-processed MP4 videos.")
+
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    enc_w = width - (width % 2)
+    enc_h = height - (height % 2)
+    if enc_w <= 0 or enc_h <= 0:
+        raise ValueError(f"Invalid video dimensions: {width}x{height}")
+
+    has_audio = bool(audio_source and _probe_video_info(audio_source).get("has_audio"))
+    cmd = [
+        ffmpeg, "-y", "-v", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24", "-s", f"{enc_w}x{enc_h}", "-r", f"{fps:.4f}",
+        "-i", "pipe:0",
+    ]
+    if has_audio and audio_source:
+        cmd.extend(["-i", audio_source, "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "192k", "-shortest"])
+    cmd.extend([
+        "-c:v", "libx264", "-preset", "medium", "-crf", str(max(0, min(51, int(crf)))),
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(out_p),
+    ])
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None
+    written = 0
+    try:
+        for frame in frame_iter:
+            arr = np.asarray(frame, dtype=np.uint8)
+            if arr.ndim == 2:
+                arr = np.stack([arr, arr, arr], axis=-1)
+            elif arr.shape[2] == 4:
+                arr = arr[:, :, :3]
+            if arr.shape[0] != enc_h or arr.shape[1] != enc_w:
+                arr = arr[:enc_h, :enc_w, :]
+            proc.stdin.write(np.ascontiguousarray(arr).tobytes())
+            written += 1
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+    stderr_bytes = proc.stderr.read() if proc.stderr else b""
+    rc = proc.wait()
+    if rc != 0 or not out_p.is_file():
+        raise RuntimeError(f"ffmpeg post-process encode failed (rc={rc}): {stderr_bytes.decode('utf-8', 'replace')[-800:]}")
+    return str(out_p), enc_w, enc_h, written
+
+
+def _tiled_sr_rgb(
+    img_rgb_u8: Any,
+    *,
+    infer_tile_fn: Any,
+    native_scale: int,
+    tile_size: int = 512,
+    tile_pad: int = 32,
+) -> Any:
+    import numpy as np  # type: ignore
+
+    h, w, _ = img_rgb_u8.shape
+    out_h, out_w = h * native_scale, w * native_scale
+    if h <= tile_size and w <= tile_size:
+        res = infer_tile_fn(img_rgb_u8)
+        return res[:out_h, :out_w, :]
+
+    output = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+    tiles_x = math.ceil(w / tile_size)
+    tiles_y = math.ceil(h / tile_size)
+    for y in range(tiles_y):
+        for x in range(tiles_x):
+            in_x0 = x * tile_size
+            in_x1 = min(in_x0 + tile_size, w)
+            in_y0 = y * tile_size
+            in_y1 = min(in_y0 + tile_size, h)
+            pad_x0 = max(in_x0 - tile_pad, 0)
+            pad_x1 = min(in_x1 + tile_pad, w)
+            pad_y0 = max(in_y0 - tile_pad, 0)
+            pad_y1 = min(in_y1 + tile_pad, h)
+
+            tile_out = infer_tile_fn(img_rgb_u8[pad_y0:pad_y1, pad_x0:pad_x1, :])
+            cx0 = (in_x0 - pad_x0) * native_scale
+            cx1 = (in_x1 - pad_x0) * native_scale
+            cy0 = (in_y0 - pad_y0) * native_scale
+            cy1 = (in_y1 - pad_y0) * native_scale
+            output[in_y0 * native_scale : in_y1 * native_scale, in_x0 * native_scale : in_x1 * native_scale, :] = (
+                tile_out[cy0:cy1, cx0:cx1, :]
+            )
+    return output
+
+
+def _build_rife_v425(weight_path: Path, device: Any, dtype: Any) -> Any:
+    import torch  # type: ignore
+    import torch.nn as nn  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    def _warp(ten_input: Any, ten_flow: Any, ten_flow_div: Any, backwarp_grid: Any) -> Any:
+        orig_dtype = ten_input.dtype
+        ten_in_f = ten_input.to(torch.float32)
+        ten_fl_f = ten_flow.to(torch.float32)
+        flow_norm = torch.cat([ten_fl_f[:, 0:1] / ten_flow_div[0], ten_fl_f[:, 1:2] / ten_flow_div[1]], dim=1)
+        g = (backwarp_grid + flow_norm).permute(0, 2, 3, 1)
+        return F.grid_sample(
+            input=ten_in_f, grid=g, mode="bilinear", padding_mode="border", align_corners=True
+        ).to(orig_dtype)
+
+    def _conv(in_planes: int, out_planes: int, kernel_size: int = 3, stride: int = 1, padding: int = 1, dilation: int = 1):
+        return nn.Sequential(
+            nn.Conv2d(in_planes, out_planes, kernel_size, stride, padding, dilation, bias=True),
+            nn.LeakyReLU(0.2, True),
+        )
+
+    class Head(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cnn0 = nn.Conv2d(3, 16, 3, 2, 1)
+            self.cnn1 = nn.Conv2d(16, 16, 3, 1, 1)
+            self.cnn2 = nn.Conv2d(16, 16, 3, 1, 1)
+            self.cnn3 = nn.ConvTranspose2d(16, 4, 4, 2, 1)
+            self.relu = nn.LeakyReLU(0.2, True)
+
+        def forward(self, x: Any) -> Any:
+            x = x.clamp(0.0, 1.0)
+            x = self.relu(self.cnn0(x))
+            x = self.relu(self.cnn1(x))
+            x = self.relu(self.cnn2(x))
+            return self.cnn3(x)
+
+    class ResConv(nn.Module):
+        def __init__(self, c: int, dilation: int = 1) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(c, c, 3, 1, dilation, dilation=dilation, groups=1)
+            self.beta = nn.Parameter(torch.ones((1, c, 1, 1)), requires_grad=True)
+            self.relu = nn.LeakyReLU(0.2, True)
+
+        def forward(self, x: Any) -> Any:
+            return self.relu(self.conv(x) * self.beta + x)
+
+    class IFBlock(nn.Module):
+        def __init__(self, in_planes: int, c: int = 64) -> None:
+            super().__init__()
+            self.conv0 = nn.Sequential(_conv(in_planes, c // 2, 3, 2, 1), _conv(c // 2, c, 3, 2, 1))
+            self.convblock = nn.Sequential(*(ResConv(c) for _ in range(8)))
+            self.lastconv = nn.Sequential(nn.ConvTranspose2d(c, 4 * 13, 4, 2, 1), nn.PixelShuffle(2))
+
+        def forward(self, x: Any, flow: Any = None, scale: float = 1.0) -> Tuple[Any, Any, Any]:
+            x = F.interpolate(x, scale_factor=1.0 / scale, mode="bilinear", align_corners=False)
+            if flow is not None:
+                flow = F.interpolate(flow, scale_factor=1.0 / scale, mode="bilinear", align_corners=False) / scale
+                x = torch.cat((x, flow), dim=1)
+            feat = self.convblock(self.conv0(x))
+            tmp = F.interpolate(self.lastconv(feat), scale_factor=scale, mode="bilinear", align_corners=False)
+            return tmp[:, :4] * scale, tmp[:, 4:5], tmp[:, 5:]
+
+    class IFNetV425(nn.Module):
+        def __init__(self, scale: float = 1.0) -> None:
+            super().__init__()
+            self.block0 = IFBlock(7 + 8, c=192)
+            self.block1 = IFBlock(8 + 4 + 8 + 8, c=128)
+            self.block2 = IFBlock(8 + 4 + 8 + 8, c=96)
+            self.block3 = IFBlock(8 + 4 + 8 + 8, c=64)
+            self.block4 = IFBlock(8 + 4 + 8 + 8, c=32)
+            self.encode = Head()
+            self.scale_list = [16.0 / scale, 8.0 / scale, 4.0 / scale, 2.0 / scale, 1.0 / scale]
+
+        def forward(
+            self, img0: Any, img1: Any, timestep: Any, ten_flow_div: Any, backwarp_grid: Any, f0: Any, f1: Any
+        ) -> Any:
+            img0 = img0.clamp(0.0, 1.0)
+            img1 = img1.clamp(0.0, 1.0)
+            warped_img0, warped_img1 = img0, img1
+            flow = None
+            mask = None
+            feat = None
+            for i, blk in enumerate((self.block0, self.block1, self.block2, self.block3, self.block4)):
+                if flow is None:
+                    flow, mask, feat = blk(
+                        torch.cat((img0, img1, f0, f1, timestep), dim=1), None, scale=self.scale_list[i]
+                    )
+                else:
+                    wf0 = _warp(f0, flow[:, :2], ten_flow_div, backwarp_grid)
+                    wf1 = _warp(f1, flow[:, 2:4], ten_flow_div, backwarp_grid)
+                    fd, m0, feat = blk(
+                        torch.cat((warped_img0, warped_img1, wf0, wf1, timestep, mask, feat), dim=1),
+                        flow,
+                        scale=self.scale_list[i],
+                    )
+                    mask = m0
+                    flow = flow + fd
+                warped_img0 = _warp(img0, flow[:, :2], ten_flow_div, backwarp_grid)
+                warped_img1 = _warp(img1, flow[:, 2:4], ten_flow_div, backwarp_grid)
+            mask = torch.sigmoid(mask)
+            return warped_img0 * mask + warped_img1 * (1.0 - mask)
+
+    raw_sd = torch.load(str(weight_path), map_location="cpu", weights_only=False)
+    sd = {k.replace("module.", ""): v for k, v in raw_sd.items()}
+    flownet = IFNetV425(scale=1.0)
+    flownet.load_state_dict(sd, strict=False)
+    flownet.eval().to(device=device, dtype=dtype)
+    return flownet
+
+
+def _select_upscale_model(params: Dict[str, Any], scale: float) -> str:
+    raw = str(params.get("upscale_model") or "").strip().lower().replace("_", "-")
+    if raw:
+        if raw not in POST_SR_SPECS:
+            raise ValueError(f"Unsupported upscale_model '{raw}'. Valid options: {', '.join(POST_SR_SPECS)}.")
+        return raw
+    return "realesrgan-x2" if scale <= 2.2 else "realesrgan-x4"
+
+
+def _resolve_post_options(params: Dict[str, Any]) -> Dict[str, Any]:
+    upscale_scale: Optional[float] = None
+    if params.get("upscale_scale") is not None:
+        val = float(params["upscale_scale"])
+        if val > 1.001:
+            upscale_scale = max(1.0, min(4.0, val))
+    elif bool(params.get("upscale_2x", False)):
+        upscale_scale = 2.0
+
+    upscale_model = _select_upscale_model(params, upscale_scale) if upscale_scale is not None else None
+    upscale_tile_size = max(256, min(1024, int(params.get("upscale_tile_size") or 512)))
+
+    rife_target_fps: Optional[float] = None
+    rife_multiplier: Optional[float] = None
+    if params.get("rife_target_fps") is not None:
+        tfps = float(params["rife_target_fps"])
+        if tfps > 0:
+            rife_target_fps = max(1.0, min(120.0, tfps))
+    elif params.get("rife_multiplier") is not None:
+        mult = float(params["rife_multiplier"])
+        if mult > 1.001:
+            rife_multiplier = max(1.0, min(8.0, mult))
+    elif bool(params.get("rife_2x", False)):
+        rife_multiplier = 2.0
+
+    post_crf = max(0, min(51, int(params.get("post_crf") if params.get("post_crf") is not None else 17)))
+    qc_strip = bool(params.get("qc_strip", False))
+    qc_frames = max(2, min(16, int(params.get("qc_frames") or 6)))
+    save_last_frame = bool(params.get("save_last_frame", False))
+
+    return {
+        "upscale_scale": upscale_scale,
+        "upscale_model": upscale_model,
+        "upscale_tile_size": upscale_tile_size,
+        "rife_target_fps": rife_target_fps,
+        "rife_multiplier": rife_multiplier,
+        "post_crf": post_crf,
+        "qc_strip": qc_strip,
+        "qc_frames": qc_frames,
+        "save_last_frame": save_last_frame,
+    }
+
+
+def _run_in_vm_upscale(
+    src_video: str,
+    dst_video: str,
+    *,
+    audio_source: str,
+    scale: float,
+    model_key: str,
+    tile_size: int = 512,
+    crf: int = 17,
+    is_demo: bool = False,
+    fallback_width: Optional[int] = None,
+    fallback_height: Optional[int] = None,
+) -> Dict[str, Any]:
+    t0 = time.time()
+    vi = _probe_video_info(src_video)
+    iw = vi["width"] or int(fallback_width or 384)
+    ih = vi["height"] or int(fallback_height or 640)
+    target_w = max(2, int(round(iw * scale)))
+    target_h = max(2, int(round(ih * scale)))
+    target_w -= target_w % 2
+    target_h -= target_h % 2
+
+    if is_demo:
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg and vi["width"] > 0:
+            cmd = [
+                ffmpeg, "-y", "-v", "error", "-i", src_video,
+                "-vf", f"scale={target_w}:{target_h}:flags=lanczos",
+                "-c:v", "libx264", "-crf", str(crf), "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
+                dst_video,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and os.path.isfile(dst_video):
+                return {
+                    "model": f"{model_key} (demo)",
+                    "scale": scale,
+                    "input_width": iw,
+                    "input_height": ih,
+                    "width": target_w,
+                    "height": target_h,
+                    "elapsed_seconds": round(time.time() - t0, 3),
+                }
+        shutil.copy2(src_video, dst_video)
+        return {
+            "model": f"{model_key} (demo)",
+            "scale": scale,
+            "input_width": iw,
+            "input_height": ih,
+            "width": target_w,
+            "height": target_h,
+            "elapsed_seconds": round(time.time() - t0, 3),
+        }
+
+    if importlib.util.find_spec("spandrel") is None:
+        _pip_install_keep_core(["spandrel>=0.4.2"])
+    if importlib.util.find_spec("cv2") is None:
+        _pip_install_keep_core(["opencv-python-headless>=4.9.0"])
+
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+    import spandrel  # type: ignore
+    import torch  # type: ignore
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    spec = POST_SR_SPECS[model_key]
+    weight_path = _remote_weights_dir() / str(spec["weight_filename"])
+    _download_weight(str(spec["weight_url"]), weight_path, label=f"downloading {model_key}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    post_cache = _get_post_cache()
+    ckey = f"sr|{model_key}"
+    if ckey in post_cache:
+        model_desc = post_cache[ckey]
+        model_desc.to(device)
+    else:
+        with _Heartbeat(f"loading {model_key} via spandrel"):
+            model_desc = spandrel.ModelLoader(device=device).load_from_file(str(weight_path))
+            model_desc.eval()
+            post_cache[ckey] = model_desc
+
+    use_half = device.type == "cuda" and getattr(model_desc, "supports_half", False)
+    if use_half:
+        model_desc.model.half()
+    native_scale = int(getattr(model_desc, "scale", spec["native_scale"]))
+
+    def _infer_tile(tile_rgb_u8: Any) -> Any:
+        t = torch.from_numpy(np.ascontiguousarray(tile_rgb_u8)).permute(2, 0, 1).unsqueeze(0).to(device)
+        t = t.half().div_(255.0) if use_half else t.float().div_(255.0)
+        with torch.inference_mode():
+            out = model_desc(t).float().clamp_(0.0, 1.0)
+        return (out[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
+
+    cap = cv2.VideoCapture(src_video)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video for Real-ESRGAN upscaling: {src_video}")
+
+    def _gen_frames() -> Iterator[Any]:
+        try:
+            while True:
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                sr = _tiled_sr_rgb(rgb, infer_tile_fn=_infer_tile, native_scale=native_scale, tile_size=tile_size, tile_pad=32)
+                if (sr.shape[1], sr.shape[0]) != (target_w, target_h):
+                    sr = cv2.resize(sr, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+                yield sr
+        finally:
+            cap.release()
+
+    try:
+        with _Heartbeat(f"upscaling video {iw}x{ih} -> {target_w}x{target_h} ({model_key})"):
+            _, ew, eh, nframes = _encode_frames_to_mp4(
+                _gen_frames(), target_w, target_h, vi["fps"], dst_video, crf=crf, audio_source=audio_source
+            )
+    finally:
+        # Park lightweight SR weights back on CPU so VRAM stays 100% free for the next diffusion shot
+        try:
+            model_desc.to("cpu")
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    return {
+        "model": model_key,
+        "native_scale": native_scale,
+        "scale": scale,
+        "input_width": iw,
+        "input_height": ih,
+        "width": ew,
+        "height": eh,
+        "frame_count": nframes,
+        "fps": round(vi["fps"], 3),
+        "elapsed_seconds": round(time.time() - t0, 3),
+    }
+
+
+def _run_in_vm_rife(
+    src_video: str,
+    dst_video: str,
+    *,
+    audio_source: str,
+    fps_multiplier: Optional[float] = None,
+    target_fps: Optional[float] = None,
+    crf: int = 17,
+    is_demo: bool = False,
+    fallback_fps: Optional[float] = None,
+) -> Dict[str, Any]:
+    t0 = time.time()
+    vi = _probe_video_info(src_video)
+    src_fps = float(vi["fps"]) if vi["width"] > 0 and vi["fps"] > 0 else float(fallback_fps or vi["fps"] or 16.0)
+    if target_fps is not None:
+        out_fps = float(target_fps)
+        eff_mult = out_fps / max(1e-3, src_fps)
+    else:
+        eff_mult = max(1.0, float(fps_multiplier or 2.0))
+        out_fps = src_fps * eff_mult
+
+    if is_demo:
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg and vi["width"] > 0:
+            cmd = [
+                ffmpeg, "-y", "-v", "error", "-i", src_video,
+                "-r", f"{out_fps:.4f}",
+                "-c:v", "libx264", "-crf", str(crf), "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
+                dst_video,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and os.path.isfile(dst_video):
+                vi2 = _probe_video_info(dst_video)
+                return {
+                    "model": "rife-v4.25 (demo)",
+                    "source_fps": round(src_fps, 3),
+                    "output_fps": round(out_fps, 3),
+                    "fps_multiplier": round(eff_mult, 3),
+                    "frame_count": vi2.get("frame_count") or 0,
+                    "elapsed_seconds": round(time.time() - t0, 3),
+                }
+        shutil.copy2(src_video, dst_video)
+        return {
+            "model": "rife-v4.25 (demo)",
+            "source_fps": round(src_fps, 3),
+            "output_fps": round(out_fps, 3),
+            "fps_multiplier": round(eff_mult, 3),
+            "elapsed_seconds": round(time.time() - t0, 3),
+        }
+
+    if importlib.util.find_spec("cv2") is None:
+        _pip_install_keep_core(["opencv-python-headless>=4.9.0"])
+
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    weight_path = _remote_weights_dir() / RIFE_V425_SPEC["weight_filename"]
+    if not (weight_path.is_file() and weight_path.stat().st_size > 1024):
+        try:
+            _download_weight(RIFE_V425_SPEC["weight_url"], weight_path, label="downloading RIFE v4.25")
+        except Exception as dl_exc:
+            print(f"[colab-video-studio] Primary RIFE download failed ({dl_exc}); trying HF fallback...", flush=True)
+            from huggingface_hub import hf_hub_download  # type: ignore
+
+            hf_p = hf_hub_download(
+                repo_id=RIFE_V425_SPEC["hf_fallback_repo"],
+                filename=RIFE_V425_SPEC["hf_fallback_file"],
+            )
+            weight_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(hf_p, weight_path)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rife_dtype = torch.float16 if device.type == "cuda" else torch.float32
+    post_cache = _get_post_cache()
+    ckey = "rife|v4.25"
+    if ckey in post_cache:
+        flownet = post_cache[ckey]
+        flownet.to(device=device, dtype=rife_dtype)
+    else:
+        with _Heartbeat("loading RIFE v4.25 IFNet"):
+            flownet = _build_rife_v425(weight_path, device, rife_dtype)
+            post_cache[ckey] = flownet
+
+    w, h = int(vi["width"]), int(vi["height"])
+    modulo = 64
+    pw = math.ceil(w / modulo) * modulo
+    ph = math.ceil(h / modulo) * modulo
+    pad_box = (0, pw - w, 0, ph - h)
+
+    ten_flow_div = torch.tensor([(pw - 1.0) / 2.0, (ph - 1.0) / 2.0], dtype=torch.float32, device=device)
+    ten_h = torch.linspace(-1.0, 1.0, pw, dtype=torch.float32, device=device).view(1, 1, 1, pw).expand(-1, -1, ph, -1)
+    ten_v = torch.linspace(-1.0, 1.0, ph, dtype=torch.float32, device=device).view(1, 1, ph, 1).expand(-1, -1, -1, pw)
+    backwarp_grid = torch.cat([ten_h, ten_v], dim=1)
+
+    def _frame_to_t(rgb_u8: Any) -> Any:
+        t = torch.from_numpy(np.ascontiguousarray(rgb_u8)).permute(2, 0, 1).unsqueeze(0).to(device=device, dtype=rife_dtype)
+        t = t / 255.0
+        if pad_box[1] or pad_box[3]:
+            t = F.pad(t, pad_box)
+        return t
+
+    def _t_to_frame(ten: Any) -> Any:
+        cropped = ten[0, :, :h, :w].float().clamp_(0.0, 1.0)
+        return (cropped.permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
+
+    is_int_mult = abs(eff_mult - round(eff_mult)) < 1e-3 and round(eff_mult) >= 1
+    int_mult = int(round(eff_mult)) if is_int_mult else 0
+    sc_thresh = 0.35
+
+    cap = cv2.VideoCapture(src_video)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video for RIFE interpolation: {src_video}")
+
+    def _gen_rife_frames() -> Iterator[Any]:
+        try:
+            ok, bgr0 = cap.read()
+            if not ok:
+                return
+            rgb0 = cv2.cvtColor(bgr0, cv2.COLOR_BGR2RGB)
+            t0_img = _frame_to_t(rgb0)
+            with torch.inference_mode():
+                f0 = flownet.encode(t0_img)
+
+            if is_int_mult:
+                while True:
+                    yield rgb0
+                    ok, bgr1 = cap.read()
+                    if not ok:
+                        break
+                    rgb1 = cv2.cvtColor(bgr1, cv2.COLOR_BGR2RGB)
+                    t1_img = _frame_to_t(rgb1)
+                    with torch.inference_mode():
+                        f1 = flownet.encode(t1_img)
+                        diff = float((t0_img - t1_img).abs().mean().item())
+                        for step in range(1, int_mult):
+                            if diff > sc_thresh:
+                                yield rgb0
+                            else:
+                                ts = torch.full((1, 1, ph, pw), step / float(int_mult), dtype=rife_dtype, device=device)
+                                mid = flownet(t0_img, t1_img, ts, ten_flow_div, backwarp_grid, f0, f1)
+                                yield _t_to_frame(mid)
+                    rgb0, t0_img, f0 = rgb1, t1_img, f1
+            else:
+                src_idx = 0
+                out_idx = 0
+                ok1, bgr1 = cap.read()
+                if not ok1:
+                    yield rgb0
+                    return
+                rgb1 = cv2.cvtColor(bgr1, cv2.COLOR_BGR2RGB)
+                t1_img = _frame_to_t(rgb1)
+                with torch.inference_mode():
+                    f1 = flownet.encode(t1_img)
+                while True:
+                    src_pos = out_idx * src_fps / max(1e-3, out_fps)
+                    while src_pos > src_idx + 1.0:
+                        ok_next, bgr_next = cap.read()
+                        if not ok_next:
+                            yield rgb1
+                            return
+                        rgb0, t0_img, f0 = rgb1, t1_img, f1
+                        rgb1 = cv2.cvtColor(bgr_next, cv2.COLOR_BGR2RGB)
+                        t1_img = _frame_to_t(rgb1)
+                        with torch.inference_mode():
+                            f1 = flownet.encode(t1_img)
+                        src_idx += 1
+                    frac = max(0.0, min(1.0, src_pos - src_idx))
+                    if frac < 1e-3:
+                        yield rgb0
+                    elif frac > 1.0 - 1e-3:
+                        yield rgb1
+                    else:
+                        with torch.inference_mode():
+                            diff = float((t0_img - t1_img).abs().mean().item())
+                            if diff > sc_thresh:
+                                yield rgb0 if frac < 0.5 else rgb1
+                            else:
+                                ts = torch.full((1, 1, ph, pw), frac, dtype=rife_dtype, device=device)
+                                mid = flownet(t0_img, t1_img, ts, ten_flow_div, backwarp_grid, f0, f1)
+                                yield _t_to_frame(mid)
+                    out_idx += 1
+        finally:
+            cap.release()
+
+    try:
+        with _Heartbeat(f"interpolating with RIFE v4.25 ({src_fps:.1f}fps -> {out_fps:.1f}fps)"):
+            _, ew, eh, nframes = _encode_frames_to_mp4(
+                _gen_rife_frames(), w, h, out_fps, dst_video, crf=crf, audio_source=audio_source
+            )
+    finally:
+        try:
+            flownet.to("cpu")
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    return {
+        "model": "rife-v4.25",
+        "source_fps": round(src_fps, 3),
+        "output_fps": round(out_fps, 3),
+        "fps_multiplier": round(eff_mult, 3),
+        "width": ew,
+        "height": eh,
+        "frame_count": nframes,
+        "elapsed_seconds": round(time.time() - t0, 3),
+    }
+
+
+def _write_stdlib_png(dest: Path, width: int = 96, height: int = 64) -> str:
+    """Zero-dependency valid PNG fallback for headless/no-Pillow test environments."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            rows.extend((int(30 + 180 * x / max(1, width - 1)), int(40 + 140 * y / max(1, height - 1)), 120))
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    dest.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(rows), level=6))
+        + _chunk(b"IEND", b"")
+    )
+    return str(dest)
+
+
+def _sample_video_frames(video_path: str, num_frames: int) -> Tuple[List[Tuple[float, Any]], Dict[str, Any]]:
+    """Sample `num_frames` RGB PIL images evenly across `video_path` using cv2 or ffmpeg fallback."""
+    vi = _probe_video_info(video_path)
+    frames_out: List[Tuple[float, Any]] = []
+    try:
+        from PIL import Image  # type: ignore
+    except Exception:
+        return [], vi
+
+    # Prefer OpenCV when available
+    try:
+        import cv2  # type: ignore
+
+        cap = cv2.VideoCapture(video_path)
+        if cap.isOpened():
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or vi["fps"] or 24.0)
+            if total <= 0:
+                all_rgb: List[Any] = []
+                while True:
+                    ok, bgr = cap.read()
+                    if not ok:
+                        break
+                    all_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                cap.release()
+                if all_rgb:
+                    total = len(all_rgb)
+                    idxs = (
+                        [int(round(i * (total - 1) / max(1, num_frames - 1))) for i in range(num_frames)]
+                        if total > 1
+                        else [0]
+                    )
+                    for idx in idxs:
+                        frames_out.append((idx / max(1e-3, fps), Image.fromarray(all_rgb[idx], mode="RGB")))
+                    return frames_out, vi
+            else:
+                idxs = (
+                    [int(round((i + 0.5) * total / num_frames)) for i in range(num_frames)]
+                    if total >= num_frames
+                    else list(range(total))
+                )
+                idxs = [max(0, min(total - 1, idx)) for idx in idxs]
+                for idx in idxs:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                    ok, bgr = cap.read()
+                    if ok:
+                        frames_out.append((idx / max(1e-3, fps), Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), mode="RGB")))
+                cap.release()
+                if frames_out:
+                    return frames_out, vi
+    except Exception:
+        pass
+
+    # Fallback: ffmpeg timestamp extraction
+    ffmpeg = shutil.which("ffmpeg")
+    dur = float(vi.get("duration") or 0.0)
+    if ffmpeg and dur > 0:
+        with tempfile.TemporaryDirectory(prefix="qc_sample_") as tmpd:
+            for i in range(num_frames):
+                ts = max(0.0, min(dur - 0.02, (i + 0.5) * dur / num_frames))
+                fp = Path(tmpd) / f"f_{i:02d}.png"
+                proc = subprocess.run(
+                    [ffmpeg, "-y", "-v", "error", "-ss", f"{ts:.3f}", "-i", video_path, "-frames:v", "1", str(fp)],
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode == 0 and fp.is_file():
+                    frames_out.append((ts, Image.open(fp).convert("RGB")))
+    return frames_out, vi
+
+
+def _make_qc_contact_sheet(
+    video_path: str,
+    qc_path: str,
+    *,
+    num_frames: int = 6,
+    title: str = "",
+) -> Dict[str, Any]:
+    out_p = Path(qc_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    samples, vi = _sample_video_frames(video_path, num_frames)
+    if not samples:
+        saved = _write_stdlib_png(out_p, 384, 96)
+        return {"path": saved, "num_frames": 0, "width": 384, "height": 96}
+
+    from PIL import Image, ImageDraw  # type: ignore
+
+    cols = min(len(samples), 6 if len(samples) <= 6 else (7 if len(samples) <= 14 else 8))
+    rows = math.ceil(len(samples) / max(1, cols))
+    sample_w, sample_h = samples[0][1].size
+    aspect = sample_w / max(1.0, float(sample_h))
+    if aspect < 0.85:
+        cell_w, cell_h = 200, int(round(200 / max(0.3, aspect)))
+    else:
+        cell_w, cell_h = 260, int(round(260 / max(0.3, aspect)))
+    cell_h = max(120, min(420, cell_h))
+
+    pad = 12
+    header_h = 42
+    label_h = 24
+    sheet_w = pad + cols * (cell_w + pad)
+    sheet_h = header_h + pad + rows * (cell_h + label_h + pad)
+
+    canvas = Image.new("RGB", (sheet_w, sheet_h), (14, 17, 23))
+    draw = ImageDraw.Draw(canvas)
+    hdr_text = title or f"{Path(video_path).name}  |  {vi.get('width') or sample_w}x{vi.get('height') or sample_h}  |  {vi.get('fps', 0):.1f}fps  |  {vi.get('duration', 0):.2f}s"
+    draw.text((pad, 13), hdr_text[:120], fill=(235, 240, 248))
+
+    for i, (ts, img) in enumerate(samples):
+        r = i // cols
+        c = i % cols
+        x0 = pad + c * (cell_w + pad)
+        y0 = header_h + pad + r * (cell_h + label_h + pad)
+        tile = img.resize((cell_w, cell_h), Image.LANCZOS)
+        canvas.paste(tile, (x0, y0))
+        draw.rectangle([x0, y0, x0 + cell_w - 1, y0 + cell_h - 1], outline=(55, 65, 81), width=1)
+        draw.rectangle([x0, y0 + cell_h, x0 + cell_w - 1, y0 + cell_h + label_h - 1], fill=(24, 29, 39))
+        draw.text((x0 + 6, y0 + cell_h + 6), f"#{i + 1:02d}  {ts:05.2f}s", fill=(190, 204, 224))
+
+    canvas.save(str(out_p), format="PNG", optimize=True)
+    return {
+        "path": str(out_p),
+        "num_frames": len(samples),
+        "width": sheet_w,
+        "height": sheet_h,
+    }
+
+
+def _extract_last_frame(video_path: str, dest_path: str) -> Dict[str, Any]:
+    out_p = Path(dest_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    # Try OpenCV first
+    try:
+        import cv2  # type: ignore
+        from PIL import Image  # type: ignore
+
+        cap = cv2.VideoCapture(video_path)
+        if cap.isOpened():
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            last_bgr = None
+            if total > 1:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total - 1))
+                ok, bgr = cap.read()
+                if ok and bgr is not None:
+                    last_bgr = bgr
+            if last_bgr is None:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                while True:
+                    ok, bgr = cap.read()
+                    if not ok:
+                        break
+                    last_bgr = bgr
+            cap.release()
+            if last_bgr is not None:
+                rgb = cv2.cvtColor(last_bgr, cv2.COLOR_BGR2RGB)
+                img = Image.fromarray(rgb, mode="RGB")
+                img.save(str(out_p), format="PNG")
+                return {"path": str(out_p), "width": img.width, "height": img.height}
+    except Exception:
+        pass
+
+    # Fallback: ffmpeg sseof
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-sseof", "-0.1", "-i", video_path, "-update", "1", "-frames:v", "1", str(out_p)],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and out_p.is_file() and out_p.stat().st_size > 64:
+            vi = _probe_video_info(video_path)
+            return {"path": str(out_p), "width": vi.get("width") or 0, "height": vi.get("height") or 0}
+
+    saved = _write_stdlib_png(out_p, 96, 96)
+    return {"path": saved, "width": 96, "height": 96}
+
+
+def _apply_post_pipeline(
+    video_path: str,
+    *,
+    params: Dict[str, Any],
+    meta: Dict[str, Any],
+    is_demo: bool,
+    qc_strip_path: Optional[str] = None,
+    last_frame_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    opts = _resolve_post_options(params)
+    need_sr = opts["upscale_scale"] is not None
+    need_rife = opts["rife_multiplier"] is not None or opts["rife_target_fps"] is not None
+    post_report: Dict[str, Any] = {}
+    temps: List[Path] = []
+    cur_video = video_path
+    orig_audio = video_path
+
+    try:
+        if need_sr or need_rife:
+            # Stage raw generated video so original audio stays intact while writing final output to `video_path`
+            raw_copy = Path(video_path).with_suffix(".raw_stage.mp4")
+            os.replace(video_path, raw_copy)
+            temps.append(raw_copy)
+            cur_video = str(raw_copy)
+            orig_audio = str(raw_copy)
+
+            meta["raw_width"] = meta.get("width")
+            meta["raw_height"] = meta.get("height")
+            meta["raw_fps"] = meta.get("fps")
+
+            if need_sr and opts["upscale_scale"] is not None and opts["upscale_model"] is not None:
+                sr_out = str(Path(video_path).with_suffix(".sr_stage.mp4")) if need_rife else video_path
+                if sr_out != video_path:
+                    temps.append(Path(sr_out))
+                sr_info = _run_in_vm_upscale(
+                    cur_video,
+                    sr_out,
+                    audio_source=orig_audio,
+                    scale=float(opts["upscale_scale"]),
+                    model_key=str(opts["upscale_model"]),
+                    tile_size=int(opts["upscale_tile_size"]),
+                    crf=int(opts["post_crf"]),
+                    is_demo=is_demo,
+                    fallback_width=meta.get("width"),
+                    fallback_height=meta.get("height"),
+                )
+                post_report["upscale"] = sr_info
+                cur_video = sr_out
+                meta["width"] = sr_info["width"]
+                meta["height"] = sr_info["height"]
+
+            if need_rife:
+                rife_info = _run_in_vm_rife(
+                    cur_video,
+                    video_path,
+                    audio_source=orig_audio,
+                    fps_multiplier=opts["rife_multiplier"],
+                    target_fps=opts["rife_target_fps"],
+                    crf=int(opts["post_crf"]),
+                    is_demo=is_demo,
+                    fallback_fps=meta.get("fps"),
+                )
+                post_report["rife"] = rife_info
+                cur_video = video_path
+                meta["fps"] = rife_info["output_fps"]
+                if rife_info.get("frame_count"):
+                    meta["num_frames"] = rife_info["frame_count"]
+                    meta["duration_seconds"] = round(
+                        int(rife_info["frame_count"]) / max(1e-3, float(rife_info["output_fps"])), 2
+                    )
+
+        # Final video sits at `video_path`
+        extra_files: Dict[str, Any] = {}
+        if opts["qc_strip"]:
+            qdest = qc_strip_path or str(Path(video_path).with_name(f"{Path(video_path).stem}_qc.png"))
+            badges: List[str] = []
+            if "upscale" in post_report:
+                badges.append(f"{post_report['upscale']['model']} ({post_report['upscale']['scale']}x)")
+            if "rife" in post_report:
+                badges.append(f"RIFE {post_report['rife']['output_fps']:.0f}fps")
+            badge_str = f"  |  {' + '.join(badges)}" if badges else ""
+            title = (
+                f"{Path(video_path).name}  |  {meta.get('width', '?')}x{meta.get('height', '?')} "
+                f"@ {meta.get('fps', '?')}fps ({meta.get('duration_seconds', '?')}s){badge_str}"
+            )
+            qc_info = _make_qc_contact_sheet(video_path, qdest, num_frames=opts["qc_frames"], title=title)
+            post_report["qc_strip"] = qc_info
+            extra_files["qc_strip_path"] = qc_info["path"]
+
+        if opts["save_last_frame"]:
+            ldest = last_frame_path or str(Path(video_path).with_name(f"{Path(video_path).stem}_last_frame.png"))
+            lf_info = _extract_last_frame(video_path, ldest)
+            post_report["last_frame"] = lf_info
+            extra_files["last_frame_path"] = lf_info["path"]
+
+        if post_report:
+            meta["post_processing"] = post_report
+        return extra_files
+    finally:
+        for tp in temps:
+            try:
+                if tp.is_file():
+                    tp.unlink()
+            except OSError:
+                pass
 
 
 def run_job(job: Dict[str, Any]) -> Dict[str, Any]:
@@ -1244,7 +2343,16 @@ def run_job(job: Dict[str, Any]) -> Dict[str, Any]:
     if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
         raise RuntimeError(f"Generation finished without writing file: {output_path}")
 
-    return {
+    extra_files = _apply_post_pipeline(
+        output_path,
+        params=params,
+        meta=meta,
+        is_demo=(spec["family"] == "demo"),
+        qc_strip_path=job.get("qc_strip_path"),
+        last_frame_path=job.get("last_frame_path"),
+    )
+
+    out_payload: Dict[str, Any] = {
         "ok": True,
         "action": "generate",
         "model": model_key,
@@ -1255,6 +2363,11 @@ def run_job(job: Dict[str, Any]) -> Dict[str, Any]:
         "metadata": meta,
         "runtime": _probe_runtime(),
     }
+    if extra_files.get("qc_strip_path"):
+        out_payload["qc_strip_path"] = extra_files["qc_strip_path"]
+    if extra_files.get("last_frame_path"):
+        out_payload["last_frame_path"] = extra_files["last_frame_path"]
+    return out_payload
 
 
 def main_from_env() -> None:

@@ -42,9 +42,19 @@ _STALE_PATTERNS = (
     "kernel not found",
     "runtime not found",
     "runtime disconnected",
+    "runtime has been disconnected",
     "kernel died",
     "websocketconnectionclosedexception",
+    "websocket",
     "connection is already closed",
+    "connection was lost",
+    "connection reset by peer",
+    "broken pipe",
+    "session expired",
+    "eof occurred in violation of protocol",
+    "timed out waiting for kernel",
+    "502 bad gateway",
+    "504 gateway timeout",
 )
 
 _CAPACITY_503_PATTERNS = (
@@ -207,7 +217,7 @@ def _resolve_image_input(value: Optional[str], label: str, tmpdir: Path) -> Tupl
         data = b""
         ctype = ""
         for attempt in range(4):
-            req = urllib.request.Request(raw, headers={"User-Agent": "colab-video-studio/1.2.5"})
+            req = urllib.request.Request(raw, headers={"User-Agent": "colab-video-studio/1.3.0"})
             try:
                 with urllib.request.urlopen(req, timeout=120) as resp:
                     data = resp.read()
@@ -743,6 +753,165 @@ class ColabVideoClient:
             out["allocation_attempts"] = attempts
         return out
 
+    @staticmethod
+    def _is_recoverable_session_error(exc: ColabVideoError) -> bool:
+        """True when an error came from a dropped/stale Colab VM or transport rather than worker user/model logic."""
+        if str(exc).startswith("Remote video worker error:"):
+            return False
+        blob = f"{exc}\n{exc.stdout}\n{exc.stderr}"
+        return _match_any(blob, _STALE_PATTERNS) or _match_any(blob, _TRANSIENT_NET_PATTERNS)
+
+    def _run_single_shot_unlocked(
+        self,
+        *,
+        name: str,
+        cgpu: Optional[str],
+        cmodel: str,
+        prompt: str,
+        ref_image: Optional[str],
+        last_image: Optional[str],
+        remote_ref_hint: Optional[str],
+        out_dir: Path,
+        safe_name: str,
+        merged: Dict[str, Any],
+        reload_model: bool,
+        allow_auto: bool,
+        max_session_retries: int,
+        session_already_recreated: bool,
+    ) -> Tuple[Dict[str, Any], bool, int]:
+        """Run one video shot on an already-locked session with automatic VM recovery and artifact download."""
+        jid = uuid.uuid4().hex[:10]
+        stem = Path(safe_name).stem
+        local_out = out_dir / safe_name
+        remote_out = f"{self.config.remote_root}/outputs/{safe_name}"
+
+        want_qc = bool(merged.get("qc_strip", False))
+        want_last = bool(merged.get("save_last_frame", False))
+        local_qc = out_dir / f"{stem}_qc.png"
+        remote_qc = f"{self.config.remote_root}/outputs/{stem}_qc.png" if want_qc else None
+        local_lf = out_dir / f"{stem}_last_frame.png"
+        remote_lf = f"{self.config.remote_root}/outputs/{stem}_last_frame.png" if want_last else None
+
+        recreated = session_already_recreated
+        recoveries = 0
+        max_retries = max(0, min(5, int(max_session_retries)))
+        t0 = time.time()
+
+        with tempfile.TemporaryDirectory(prefix="colab_video_refs_") as ref_tmp:
+            ref_tmp_p = Path(ref_tmp)
+            ref_p, ref_url = _resolve_image_input(ref_image, "Reference image", ref_tmp_p)
+            last_p, last_url = _resolve_image_input(last_image, "Last-frame image", ref_tmp_p)
+
+            remote_res: Optional[Dict[str, Any]] = None
+            last_err: Optional[Exception] = None
+            use_remote_ref_hint = remote_ref_hint
+
+            for attempt in range(max_retries + 1):
+                try:
+                    if not recreated and attempt == 0:
+                        self._ensure_worker(name, force=False)
+                    if use_remote_ref_hint:
+                        r_ref: Optional[str] = use_remote_ref_hint
+                    else:
+                        r_ref = ref_url
+                        if ref_p:
+                            r_ref = f"{self.config.remote_root}/inputs/ref_{jid}{ref_p.suffix or '.png'}"
+                            self._run_colab(["upload", "-s", name, str(ref_p), r_ref], timeout=120, retry_transient=True)
+                    r_last = last_url
+                    if last_p:
+                        r_last = f"{self.config.remote_root}/inputs/last_{jid}{last_p.suffix or '.png'}"
+                        self._run_colab(["upload", "-s", name, str(last_p), r_last], timeout=120, retry_transient=True)
+
+                    job_payload: Dict[str, Any] = {
+                        "action": "generate",
+                        "job_id": jid,
+                        "model": cmodel,
+                        "prompt": prompt,
+                        "ref_image_path": r_ref,
+                        "last_image_path": r_last,
+                        "output_path": remote_out,
+                        "params": merged,
+                        "reload_model": reload_model,
+                    }
+                    if remote_qc:
+                        job_payload["qc_strip_path"] = remote_qc
+                    if remote_lf:
+                        job_payload["last_frame_path"] = remote_lf
+
+                    remote_res = self._execute_worker(
+                        name,
+                        job_payload,
+                        wall_timeout=self.config.job_wall_timeout,
+                    )
+                    break
+                except ColabVideoError as exc:
+                    last_err = exc
+                    if attempt < max_retries and allow_auto and self._is_recoverable_session_error(exc):
+                        print(
+                            f"[colab-video-studio] Session '{name}' dropped ({exc}); recreating Colab VM "
+                            f"(recovery {attempt + 1}/{max_retries})...",
+                            flush=True,
+                        )
+                        self._start_unlocked(
+                            name=name,
+                            gpu=cgpu,
+                            tpu=self.config.tpu,
+                            high_mem=self.config.high_mem,
+                            warmup=False,
+                            model=cmodel,
+                            params=merged,
+                            force_recreate=True,
+                        )
+                        recreated = True
+                        recoveries += 1
+                        use_remote_ref_hint = None  # VM was recreated; re-upload local ref_p if present
+                        continue
+                    raise
+
+            if remote_res is None:
+                raise last_err or ColabVideoError("Video generation failed unexpectedly.")
+
+            actual_remote = str(remote_res.get("output_path") or remote_out)
+            self._run_colab(["download", "-s", name, actual_remote, str(local_out)], timeout=300, retry_transient=True)
+            if not local_out.is_file() or local_out.stat().st_size == 0:
+                raise ColabVideoError(f"Downloaded video is missing or empty: {local_out}")
+
+            dl_qc: Optional[str] = None
+            actual_remote_qc = remote_res.get("qc_strip_path")
+            if actual_remote_qc:
+                self._run_colab(["download", "-s", name, str(actual_remote_qc), str(local_qc)], timeout=120, retry_transient=True)
+                if local_qc.is_file() and local_qc.stat().st_size > 0:
+                    dl_qc = str(local_qc)
+
+            dl_lf: Optional[str] = None
+            actual_remote_lf = remote_res.get("last_frame_path")
+            if actual_remote_lf:
+                self._run_colab(["download", "-s", name, str(actual_remote_lf), str(local_lf)], timeout=120, retry_transient=True)
+                if local_lf.is_file() and local_lf.stat().st_size > 0:
+                    dl_lf = str(local_lf)
+
+        res_dict: Dict[str, Any] = {
+            "ok": True,
+            "model": cmodel,
+            "output_path": str(local_out),
+            "file_size_bytes": local_out.stat().st_size,
+            "session": name,
+            "session_created": recreated,
+            "session_recoveries": recoveries,
+            "model_cache_hit": bool(remote_res.get("cache_hit", False)),
+            "elapsed_seconds": round(time.time() - t0, 3),
+            "remote_elapsed_seconds": remote_res.get("elapsed_seconds"),
+            "remote_metadata": remote_res.get("metadata", {}),
+            "remote_runtime": remote_res.get("runtime", {}),
+        }
+        if dl_qc:
+            res_dict["qc_strip_path"] = dl_qc
+        if dl_lf:
+            res_dict["last_frame_path"] = dl_lf
+        if actual_remote_lf:
+            res_dict["remote_last_frame_path"] = str(actual_remote_lf)
+        return res_dict, recreated, recoveries
+
     def generate(
         self,
         *,
@@ -758,6 +927,7 @@ class ColabVideoClient:
         reload_model: bool = False,
         auto_start: Optional[bool] = None,
         stop_after: bool = False,
+        max_session_retries: int = 1,
     ) -> Dict[str, Any]:
         if not prompt or not prompt.strip():
             raise ValueError("`prompt` must be a non-empty string.")
@@ -781,119 +951,282 @@ class ColabVideoClient:
         else:
             safe_name = f"{_sanitize_slug(cmodel, 18)}_{ts}_{_sanitize_slug(prompt, 20)}_{jid}.mp4"
 
-        local_out = out_dir / safe_name
-        remote_out = f"{self.config.remote_root}/outputs/{safe_name}"
-
         merged = dict(self.config.default_params)
         if params:
             merged.update(params)
 
         t0 = time.time()
-        with tempfile.TemporaryDirectory(prefix="colab_video_refs_") as ref_tmp:
-            ref_tmp_p = Path(ref_tmp)
-            ref_p, ref_url = _resolve_image_input(ref_image, "Reference image", ref_tmp_p)
-            last_p, last_url = _resolve_image_input(last_image, "Last-frame image", ref_tmp_p)
-            with self._session_lock(name):
-                recreated = False
+        with self._session_lock(name):
+            recreated = False
+            if not self.session_exists(name):
+                if not allow_auto:
+                    raise ColabVideoError(f"Session '{name}' is not active and auto_start is disabled.")
+                self._start_unlocked(
+                    name=name,
+                    gpu=cgpu,
+                    tpu=self.config.tpu,
+                    high_mem=self.config.high_mem,
+                    warmup=False,
+                    model=cmodel,
+                    params=merged,
+                    force_recreate=False,
+                )
+                recreated = True
+
+            out, recreated, _rec = self._run_single_shot_unlocked(
+                name=name,
+                cgpu=cgpu,
+                cmodel=cmodel,
+                prompt=prompt,
+                ref_image=ref_image,
+                last_image=last_image,
+                remote_ref_hint=None,
+                out_dir=out_dir,
+                safe_name=safe_name,
+                merged=merged,
+                reload_model=reload_model,
+                allow_auto=allow_auto,
+                max_session_retries=max_session_retries,
+                session_already_recreated=recreated,
+            )
+
+            stopped = False
+            if stop_after:
+                self._run_colab(["stop", "-s", name], check=False, timeout=60)
+                self._clear_sync(name)
+                stopped = True
+
+        out["session_created"] = recreated
+        out["session_stopped"] = stopped
+        out["elapsed_seconds"] = round(time.time() - t0, 3)
+        out["next_step_hint"] = (
+            f"Video saved locally to {out['output_path']}. "
+            + (
+                "Colab session was stopped automatically."
+                if stopped
+                else "Call video_stop_session when finished to stop Google Colab Compute Units billing."
+            )
+        )
+        return out
+
+    def generate_batch(
+        self,
+        *,
+        shots: List[Dict[str, Any]],
+        model: Optional[str] = None,
+        output_dir: Optional[str] = None,
+        session_name: Optional[str] = None,
+        gpu: Optional[str] = None,
+        shared_params: Optional[Dict[str, Any]] = None,
+        chain_last_frame: bool = False,
+        continue_on_error: bool = True,
+        max_session_retries: int = 2,
+        auto_start: Optional[bool] = None,
+        stop_after: bool = True,
+        progress_callback: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Run a multi-shot batch on a single warm Colab VM with auto-recovery, QC strips, chaining, and auto-stop."""
+        if not isinstance(shots, list) or not shots:
+            raise ValueError("`shots` must be a non-empty list of shot objects.")
+        if len(shots) > 32:
+            raise ValueError("`shots` supports at most 32 items per batch.")
+        for idx, s in enumerate(shots):
+            if not isinstance(s, dict) or not isinstance(s.get("prompt"), str) or not s["prompt"].strip():
+                raise ValueError(f"Shot at index {idx} must be an object with a non-empty `prompt`.")
+
+        base_model = normalize_video_model(model) if model is not None else self.config.default_model
+        name = session_name or self.config.session_name
+        cgpu = normalize_gpu(gpu) if gpu is not None else self.config.gpu
+        allow_auto = self.config.auto_start if auto_start is None else auto_start
+        out_dir = Path(os.path.expanduser(output_dir)).resolve() if output_dir else self.config.output_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = out_dir / "batch_manifest.json"
+
+        base_params = dict(self.config.default_params)
+        if shared_params:
+            base_params.update({k: v for k, v in shared_params.items() if v is not None})
+        # Default QC strips ON for batch runs unless explicitly disabled
+        if "qc_strip" not in base_params:
+            base_params["qc_strip"] = True
+        base_seed = base_params.get("seed")
+
+        _PER_SHOT_SKIP = {"prompt", "shot_id", "name", "model", "ref_image", "last_image", "output_name", "reload_model"}
+
+        t0 = time.time()
+        results: List[Dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        total_recoveries = 0
+        created_initially = False
+        stopped = False
+
+        def _notify(current_shot: Optional[str], phase: str) -> None:
+            if progress_callback is None:
+                return
+            try:
+                progress_callback(
+                    {
+                        "total_shots": len(shots),
+                        "completed_shots": succeeded + failed,
+                        "succeeded_shots": succeeded,
+                        "failed_shots": failed,
+                        "current_shot": current_shot,
+                        "phase": phase,
+                        "session_recoveries": total_recoveries,
+                    }
+                )
+            except Exception:
+                pass
+
+        def _write_manifest() -> None:
+            payload = {
+                "version": "1.3.0",
+                "session": name,
+                "output_dir": str(out_dir),
+                "total_shots": len(shots),
+                "succeeded_count": succeeded,
+                "failed_count": failed,
+                "chain_last_frame": chain_last_frame,
+                "session_recoveries": total_recoveries,
+                "updated_at": time.time(),
+                "results": results,
+            }
+            manifest_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        with self._session_lock(name):
+            try:
                 if not self.session_exists(name):
                     if not allow_auto:
                         raise ColabVideoError(f"Session '{name}' is not active and auto_start is disabled.")
+                    _notify(None, "provisioning_vm")
                     self._start_unlocked(
                         name=name,
                         gpu=cgpu,
                         tpu=self.config.tpu,
                         high_mem=self.config.high_mem,
                         warmup=False,
-                        model=cmodel,
-                        params=merged,
+                        model=base_model,
+                        params=base_params,
                         force_recreate=False,
                     )
-                    recreated = True
+                    created_initially = True
 
-                remote_res: Optional[Dict[str, Any]] = None
-                last_err: Optional[Exception] = None
-                for attempt in range(2):
+                vm_ready = created_initially
+                prev_local_last_frame: Optional[str] = None
+                prev_remote_last_frame: Optional[str] = None
+
+                for idx, shot in enumerate(shots):
+                    shot_id = str(shot.get("shot_id") or shot.get("name") or f"shot_{idx:02d}")
+                    shot_model = normalize_video_model(shot["model"]) if shot.get("model") else base_model
+                    shot_params = dict(base_params)
+                    for k, v in shot.items():
+                        if k not in _PER_SHOT_SKIP and v is not None:
+                            shot_params[k] = v
+                    if shot.get("seed") is None and base_seed is not None:
+                        shot_params["seed"] = int(base_seed) + idx
+                    if chain_last_frame and idx < len(shots) - 1:
+                        shot_params["save_last_frame"] = True
+
+                    raw_out_name = shot.get("output_name")
+                    if raw_out_name:
+                        safe_name = os.path.basename(str(raw_out_name).strip())
+                        if not os.path.splitext(safe_name)[1]:
+                            safe_name += ".mp4"
+                    else:
+                        safe_name = f"{_sanitize_slug(shot_id, 40)}.mp4"
+
+                    shot_ref = shot.get("ref_image")
+                    remote_hint: Optional[str] = None
+                    chained_from_prev = False
+                    if not shot_ref and chain_last_frame and idx > 0 and prev_local_last_frame:
+                        shot_ref = prev_local_last_frame
+                        remote_hint = prev_remote_last_frame
+                        chained_from_prev = True
+
+                    _notify(shot_id, f"generating {idx + 1}/{len(shots)}")
+                    print(
+                        f"[colab-video-studio] Batch [{idx + 1}/{len(shots)}] {shot_id} ({shot_model}) -> {safe_name}",
+                        flush=True,
+                    )
                     try:
-                        if not recreated and attempt == 0:
-                            self._ensure_worker(name, force=False)
-                        r_ref = ref_url
-                        if ref_p:
-                            r_ref = f"{self.config.remote_root}/inputs/ref_{jid}{ref_p.suffix or '.png'}"
-                            self._run_colab(["upload", "-s", name, str(ref_p), r_ref], timeout=120, retry_transient=True)
-                        r_last = last_url
-                        if last_p:
-                            r_last = f"{self.config.remote_root}/inputs/last_{jid}{last_p.suffix or '.png'}"
-                            self._run_colab(["upload", "-s", name, str(last_p), r_last], timeout=120, retry_transient=True)
-
-                        remote_res = self._execute_worker(
-                            name,
-                            {
-                                "action": "generate",
-                                "job_id": jid,
-                                "model": cmodel,
-                                "prompt": prompt,
-                                "ref_image_path": r_ref,
-                                "last_image_path": r_last,
-                                "output_path": remote_out,
-                                "params": merged,
-                                "reload_model": reload_model,
-                            },
-                            wall_timeout=self.config.job_wall_timeout,
+                        shot_res, vm_was_recreated, shot_rec = self._run_single_shot_unlocked(
+                            name=name,
+                            cgpu=cgpu,
+                            cmodel=shot_model,
+                            prompt=str(shot["prompt"]),
+                            ref_image=shot_ref,
+                            last_image=shot.get("last_image"),
+                            remote_ref_hint=remote_hint,
+                            out_dir=out_dir,
+                            safe_name=safe_name,
+                            merged=shot_params,
+                            reload_model=bool(shot.get("reload_model", False)),
+                            allow_auto=allow_auto,
+                            max_session_retries=max_session_retries,
+                            session_already_recreated=vm_ready,
                         )
-                        break
-                    except ColabVideoError as exc:
-                        last_err = exc
-                        is_worker = str(exc).startswith("Remote video worker error:")
-                        if (
-                            attempt == 0
-                            and allow_auto
-                            and not is_worker
-                            and _match_any(f"{exc}\n{exc.stdout}\n{exc.stderr}", _STALE_PATTERNS)
-                        ):
-                            self._start_unlocked(
-                                name=name,
-                                gpu=cgpu,
-                                tpu=self.config.tpu,
-                                high_mem=self.config.high_mem,
-                                warmup=False,
-                                model=cmodel,
-                                params=merged,
-                                force_recreate=True,
-                            )
-                            recreated = True
-                            continue
-                        raise
-
-                if remote_res is None:
-                    raise last_err or ColabVideoError("Video generation failed unexpectedly.")
-
-                actual_remote = str(remote_res.get("output_path") or remote_out)
-                self._run_colab(["download", "-s", name, actual_remote, str(local_out)], timeout=300, retry_transient=True)
-                if not local_out.is_file() or local_out.stat().st_size == 0:
-                    raise ColabVideoError(f"Downloaded video is missing or empty: {local_out}")
-
-                stopped = False
+                        vm_ready = True
+                        total_recoveries += shot_rec
+                        succeeded += 1
+                        shot_entry: Dict[str, Any] = {
+                            "index": idx,
+                            "shot_id": shot_id,
+                            "chained_from_prev": chained_from_prev,
+                        }
+                        shot_entry.update(shot_res)
+                        results.append(shot_entry)
+                        prev_local_last_frame = shot_res.get("last_frame_path")
+                        prev_remote_last_frame = shot_res.get("remote_last_frame_path")
+                        _write_manifest()
+                    except Exception as exc:
+                        failed += 1
+                        err_entry: Dict[str, Any] = {
+                            "index": idx,
+                            "shot_id": shot_id,
+                            "ok": False,
+                            "model": shot_model,
+                            "error": str(exc),
+                        }
+                        if isinstance(exc, ColabVideoError) and exc.remote_traceback:
+                            err_entry["remote_traceback"] = exc.remote_traceback
+                        results.append(err_entry)
+                        prev_local_last_frame = None
+                        prev_remote_last_frame = None
+                        _write_manifest()
+                        print(f"[colab-video-studio] Batch [{idx + 1}/{len(shots)}] {shot_id} FAILED: {exc}", flush=True)
+                        if not continue_on_error:
+                            break
+                    _notify(shot_id, f"finished {idx + 1}/{len(shots)}")
+            finally:
                 if stop_after:
+                    _notify(None, "stopping_session")
                     self._run_colab(["stop", "-s", name], check=False, timeout=60)
                     self._clear_sync(name)
                     stopped = True
 
+        _write_manifest()
         return {
-            "ok": True,
-            "model": cmodel,
-            "output_path": str(local_out),
-            "file_size_bytes": local_out.stat().st_size,
+            "ok": failed == 0 and succeeded == len(shots),
+            "partial_ok": succeeded > 0,
+            "total_shots": len(shots),
+            "succeeded_count": succeeded,
+            "failed_count": failed,
             "session": name,
-            "session_created": recreated,
+            "session_created": created_initially,
+            "session_recoveries": total_recoveries,
             "session_stopped": stopped,
-            "model_cache_hit": bool(remote_res.get("cache_hit", False)),
+            "chain_last_frame": chain_last_frame,
+            "output_dir": str(out_dir),
+            "manifest_path": str(manifest_path),
+            "results": results,
             "elapsed_seconds": round(time.time() - t0, 3),
-            "remote_elapsed_seconds": remote_res.get("elapsed_seconds"),
-            "remote_metadata": remote_res.get("metadata", {}),
-            "remote_runtime": remote_res.get("runtime", {}),
             "next_step_hint": (
-                f"Video saved locally to {local_out}. "
-                "Call video_stop_session when finished to stop Google Colab Compute Units billing."
+                f"Batch finished ({succeeded}/{len(shots)} succeeded). Manifest saved to {manifest_path}. "
+                + (
+                    "Colab session was stopped automatically to save Compute Units."
+                    if stopped
+                    else "Call video_stop_session when finished to stop Google Colab Compute Units billing."
+                )
             ),
         }
 

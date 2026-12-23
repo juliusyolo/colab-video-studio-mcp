@@ -86,6 +86,18 @@ def _build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--video-vae", default=None, choices=["auto", "conv", "diffusion"])
     pg.add_argument("--vae-tiling", action="store_true", default=None)
     pg.add_argument("--vae-slicing", action="store_true", default=None)
+    pg.add_argument("--upscale-2x", action="store_true", default=None)
+    pg.add_argument("--upscale-scale", type=float, default=None)
+    pg.add_argument("--upscale-model", default=None, choices=["realesrgan-x2", "realesrgan-x4", "realesrgan-anime"])
+    pg.add_argument("--upscale-tile-size", type=int, default=None)
+    pg.add_argument("--rife-2x", action="store_true", default=None)
+    pg.add_argument("--rife-multiplier", type=float, default=None)
+    pg.add_argument("--rife-target-fps", type=float, default=None)
+    pg.add_argument("--post-crf", type=int, default=None)
+    pg.add_argument("--qc-strip", action="store_true", default=None)
+    pg.add_argument("--qc-frames", type=int, default=None)
+    pg.add_argument("--save-last-frame", action="store_true", default=None)
+    pg.add_argument("--max-session-retries", type=int, default=1)
     pg.add_argument("-o", "--output-dir", default=None)
     pg.add_argument("--output-name", default=None)
     pg.add_argument("-s", "--session", default=None)
@@ -94,6 +106,30 @@ def _build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--reload-model", action="store_true")
     pg.add_argument("--no-auto-start", action="store_true")
     pg.add_argument("--stop-after", action="store_true")
+
+    pb = sub.add_parser("batch", help="Generate a multi-shot storyboard batch from a JSON file on one warm VM.")
+    pb.add_argument("--shots-file", required=True, help="Path to JSON file containing an array of shot objects.")
+    pb.add_argument("-m", "--model", default=None, choices=list(VALID_VIDEO_MODELS))
+    pb.add_argument("--aspect-ratio", default=None, choices=["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"])
+    pb.add_argument("--width", type=int, default=None)
+    pb.add_argument("--height", type=int, default=None)
+    pb.add_argument("--duration", type=float, default=None)
+    pb.add_argument("--fps", type=int, default=None)
+    pb.add_argument("--seed", type=int, default=None)
+    pb.add_argument("--upscale-2x", action="store_true", default=None)
+    pb.add_argument("--upscale-scale", type=float, default=None)
+    pb.add_argument("--upscale-model", default=None, choices=["realesrgan-x2", "realesrgan-x4", "realesrgan-anime"])
+    pb.add_argument("--rife-2x", action="store_true", default=None)
+    pb.add_argument("--rife-multiplier", type=float, default=None)
+    pb.add_argument("--rife-target-fps", type=float, default=None)
+    pb.add_argument("--no-qc-strip", action="store_true")
+    pb.add_argument("--chain-last-frame", action="store_true")
+    pb.add_argument("--fail-fast", action="store_true")
+    pb.add_argument("--max-session-retries", type=int, default=2)
+    pb.add_argument("-o", "--output-dir", default=None)
+    pb.add_argument("-s", "--session", default=None)
+    pb.add_argument("--gpu", default=None)
+    pb.add_argument("--keep-session", action="store_true", help="Do not stop Colab session after batch completes.")
 
     pr = sub.add_parser("restart", help="Restart remote kernel (clears VRAM).")
     pr.add_argument("-s", "--session", default=None)
@@ -166,6 +202,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "guidance_scale", "guidance_scale_2", "flow_shift", "embedded_guidance_scale",
                 "use_dynamic_cfg", "seed", "lora_path", "lora_weight_name", "lora_scale",
                 "offload_mode", "quantization", "dtype", "video_vae", "vae_tiling", "vae_slicing",
+                "upscale_2x", "upscale_scale", "upscale_model", "upscale_tile_size",
+                "rife_2x", "rife_multiplier", "rife_target_fps", "post_crf",
+                "qc_strip", "qc_frames", "save_last_frame",
             ):
                 val = getattr(args, key, None)
                 if val is not None:
@@ -184,10 +223,41 @@ def main(argv: Optional[List[str]] = None) -> int:
                     reload_model=args.reload_model,
                     auto_start=False if args.no_auto_start else None,
                     stop_after=args.stop_after,
+                    max_session_retries=args.max_session_retries,
                 ),
                 compact=args.compact,
             )
             return 0
+        if args.command == "batch":
+            with open(args.shots_file, "r", encoding="utf-8") as fh:
+                shots_data = json.load(fh)
+            if not isinstance(shots_data, list):
+                raise ValueError("--shots-file must contain a JSON array of shot objects.")
+            shared: Dict[str, Any] = {}
+            for key in (
+                "aspect_ratio", "width", "height", "duration", "fps", "seed",
+                "upscale_2x", "upscale_scale", "upscale_model",
+                "rife_2x", "rife_multiplier", "rife_target_fps",
+            ):
+                val = getattr(args, key, None)
+                if val is not None:
+                    shared[key] = val
+            if args.no_qc_strip:
+                shared["qc_strip"] = False
+            res = client.generate_batch(
+                shots=shots_data,
+                model=args.model,
+                output_dir=args.output_dir,
+                session_name=args.session,
+                gpu=args.gpu,
+                shared_params=shared,
+                chain_last_frame=args.chain_last_frame,
+                continue_on_error=not args.fail_fast,
+                max_session_retries=args.max_session_retries,
+                stop_after=not args.keep_session,
+            )
+            _print_json(res, compact=args.compact)
+            return 0 if res.get("ok") else 1
         if args.command == "restart":
             _print_json(client.restart_kernel(args.session), compact=args.compact)
             return 0

@@ -36,6 +36,7 @@ STATE = Path(os.environ["FAKE_VIDEO_COLAB_STATE"])
 STATE.mkdir(parents=True, exist_ok=True)
 SF = STATE / "sessions.json"
 F503 = STATE / "fail_503.json"
+FDROP = STATE / "fail_drop_once.json"
 
 def load_s():
     return json.loads(SF.read_text()) if SF.is_file() else {}
@@ -114,7 +115,17 @@ if cmd == "exec":
     jp_s = env.get("COLAB_VIDEO_JOB_PATH")
     if jp_s and os.path.isfile(jp_s):
         jp = Path(jp_s); job = json.loads(jp.read_text())
-        for f in ("output_path", "result_path", "ref_image_path", "last_image_path"):
+        if FDROP.is_file() and job.get("action") == "generate":
+            drop_cfg = json.loads(FDROP.read_text())
+            rem = int(drop_cfg.get("trigger_on_call", 0))
+            if rem == 1:
+                FDROP.unlink()
+                print("RuntimeError: Connection was lost.", file=sys.stderr)
+                sys.exit(1)
+            elif rem > 1:
+                drop_cfg["trigger_on_call"] = rem - 1
+                FDROP.write_text(json.dumps(drop_cfg))
+        for f in ("output_path", "result_path", "ref_image_path", "last_image_path", "qc_strip_path", "last_frame_path"):
             val = job.get(f)
             if isinstance(val, str) and val.startswith("/content"):
                 job[f] = str(vm / val.lstrip("/"))
@@ -209,9 +220,10 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(len(lines), 6)
 
         tools = [t["name"] for t in lines[1]["result"]["tools"]]
-        self.assertEqual(len(tools), 10)
+        self.assertEqual(len(tools), 11)
         self.assertIn("video_list_models", tools)
         self.assertIn("video_generate", tools)
+        self.assertIn("video_generate_batch", tools)
         self.assertIn("video_job_status", tools)
         self.assertIn("video_job_cancel", tools)
 
@@ -303,6 +315,139 @@ class IntegrationTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_post_processing_helpers_and_stale_detection(self) -> None:
+        from colab_video_studio.client import ColabVideoError
+
+        opts = remote_worker._resolve_post_options({"upscale_2x": True, "rife_2x": True, "qc_strip": True, "save_last_frame": True})
+        self.assertEqual(opts["upscale_scale"], 2.0)
+        self.assertEqual(opts["upscale_model"], "realesrgan-x2")
+        self.assertEqual(opts["rife_multiplier"], 2.0)
+        self.assertTrue(opts["qc_strip"])
+        self.assertTrue(opts["save_last_frame"])
+
+        opts4 = remote_worker._resolve_post_options({"upscale_scale": 4.0, "rife_target_fps": 60})
+        self.assertEqual(opts4["upscale_model"], "realesrgan-x4")
+        self.assertEqual(opts4["rife_target_fps"], 60.0)
+
+        self.assertTrue(
+            ColabVideoClient._is_recoverable_session_error(
+                ColabVideoError("Remote Colab execution did not return structured result: RuntimeError: Connection was lost.")
+            )
+        )
+        self.assertFalse(
+            ColabVideoClient._is_recoverable_session_error(
+                ColabVideoError("Remote video worker error: RuntimeError: Connection was lost.")
+            )
+        )
+
+    def test_single_generate_with_in_vm_post_processing(self) -> None:
+        res = self.client.generate(
+            prompt="Cinematic snowy canyon",
+            model="demo",
+            output_name="hero_clip.mp4",
+            params={
+                "width": 192,
+                "height": 320,
+                "fps": 16,
+                "duration": 1.0,
+                "upscale_2x": True,
+                "rife_2x": True,
+                "qc_strip": True,
+                "qc_frames": 4,
+                "save_last_frame": True,
+            },
+            stop_after=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["session_stopped"])
+        self.assertTrue(Path(res["output_path"]).is_file())
+        self.assertTrue(Path(res["qc_strip_path"]).is_file())
+        self.assertTrue(Path(res["last_frame_path"]).is_file())
+        meta = res["remote_metadata"]
+        self.assertEqual(meta["width"], 384)
+        self.assertEqual(meta["height"], 640)
+        self.assertAlmostEqual(meta["fps"], 32.0, places=1)
+        self.assertIn("upscale", meta["post_processing"])
+        self.assertIn("rife", meta["post_processing"])
+        self.assertIn("qc_strip", meta["post_processing"])
+        self.assertIn("last_frame", meta["post_processing"])
+
+    def test_batch_chain_auto_recovery_and_auto_stop(self) -> None:
+        # Simulate a stale Colab WebSocket disconnect on the 2nd shot
+        (self.state / "fail_drop_once.json").write_text(json.dumps({"trigger_on_call": 2}))
+        srv = VideoStudioMcpServer(self.client)
+        r1 = srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "video_generate_batch",
+                    "arguments": {
+                        "model": "demo",
+                        "width": 192,
+                        "height": 320,
+                        "fps": 16,
+                        "duration": 1.0,
+                        "seed": 100,
+                        "upscale_2x": True,
+                        "rife_2x": True,
+                        "chain_last_frame": True,
+                        "stop_after": True,
+                        "wait_seconds": 30,
+                        "shots": [
+                            {"shot_id": "shot_00", "prompt": "Opening frosted pine canopy"},
+                            {"shot_id": "shot_01", "prompt": "Plunging golden waterfall gorge"},
+                            {"shot_id": "shot_02", "prompt": "Warm Gothic Christmas parlor"},
+                        ],
+                    },
+                },
+            }
+        )
+        body = json.loads(r1["result"]["content"][0]["text"])
+        if body.get("status") == "running":
+            r2 = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "video_job_status",
+                        "arguments": {"job_id": body["job_id"], "wait_seconds": 30},
+                    },
+                }
+            )
+            body = json.loads(r2["result"]["content"][0]["text"])
+
+        self.assertTrue(body["ok"], f"Batch failed: {body}")
+        self.assertEqual(body["succeeded_count"], 3)
+        self.assertEqual(body["failed_count"], 0)
+        self.assertGreaterEqual(body["session_recoveries"], 1)
+        self.assertTrue(body["session_stopped"])
+        self.assertFalse(self.client.session_exists("vid-test"))
+        self.assertTrue(Path(body["manifest_path"]).is_file())
+        self.assertEqual(len(body["results"]), 3)
+        self.assertFalse(body["results"][0]["chained_from_prev"])
+        self.assertTrue(body["results"][1]["chained_from_prev"])
+        self.assertTrue(body["results"][2]["chained_from_prev"])
+        self.assertEqual(body["results"][1]["remote_metadata"]["mode"], "i2v")
+        self.assertEqual(body["results"][2]["remote_metadata"]["mode"], "i2v")
+        for item in body["results"]:
+            self.assertTrue(Path(item["output_path"]).is_file())
+            self.assertTrue(Path(item["qc_strip_path"]).is_file())
+
+    def test_manifest_matches_mcp_tools(self) -> None:
+        from colab_video_studio import __version__
+        from colab_video_studio.mcp_server import TOOL_DEFINITIONS
+
+        manifest_path = Path(__file__).resolve().parent.parent / "manifest.avemo.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], __version__)
+        self.assertIn(f"@v{__version__}", " ".join(manifest["driver"]["args"]))
+        manifest_names = [a["name"] for a in manifest["actions"]]
+        server_names = [t["name"] for t in TOOL_DEFINITIONS]
+        self.assertEqual(manifest_names, server_names)
 
 
 if __name__ == "__main__":

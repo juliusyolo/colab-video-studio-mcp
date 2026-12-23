@@ -178,7 +178,7 @@ def _format_job_response(rec: Dict[str, Any], log_path: Path) -> Dict[str, Any]:
             "log_tail": log_tail,
         }
 
-    return {
+    out = {
         "ok": True,
         "status": status,
         "job_id": rec["job_id"],
@@ -191,6 +191,9 @@ def _format_job_response(rec: Dict[str, Any], log_path: Path) -> Dict[str, Any]:
             f"Call video_job_status(job_id='{rec['job_id']}', wait_seconds=20) to continue waiting."
         ),
     }
+    if rec.get("progress"):
+        out["progress"] = rec["progress"]
+    return out
 
 
 def start_background_job(
@@ -371,6 +374,13 @@ def _execute_job_file(job_file: Path) -> int:
             res = client.start_session(**kwargs)
         elif action == "generate":
             res = client.generate(**kwargs)
+        elif action == "generate_batch":
+            def _on_progress(prog: Dict[str, Any]) -> None:
+                rec["progress"] = prog
+                _atomic_write_json(job_file, rec)
+
+            kwargs["progress_callback"] = _on_progress
+            res = client.generate_batch(**kwargs)
         else:
             raise ValueError(f"Unsupported background action: {action}")
 

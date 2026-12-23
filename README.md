@@ -29,6 +29,12 @@ Universal, zero-clone, cross-platform **MCP Server & CLI** for running mainstrea
 - **Geometry & Timing**: `aspect_ratio` (`16:9`/`9:16`/`1:1`/`4:3`/`3:4`/`3:2`/`2:3`), `width`, `height`, `duration`, `num_frames`, `fps` (auto-snapped cleanly per model's spatial stride & temporal grid)
 - **Sampling & Model-Specific Guidance**: `steps`, `guidance_scale`, `guidance_scale_2` (Wan 2.2 MoE dual-expert), `flow_shift` (Wan UniPC scheduler), `embedded_guidance_scale` (HunyuanVideo), `use_dynamic_cfg` (CogVideoX 1.5), `seed`
 - **LoRA & Hardware Tuning**: `lora_path`, `lora_weight_name`, `lora_scale`, `offload_mode` (`auto`/`none`/`model_cpu`/`sequential_cpu`/`disk`), `quantization` (`auto`/`none`/`fp8-cast`/`fp8-scaled-mm`/`bnb-4bit`/`bnb-8bit`), `dtype`, `video_vae` (`conv`/`diffusion`), `vae_tiling`, `vae_slicing`, `extra_params`
+- **One-Stop In-VM Post-Processing (v1.3.0)**:
+  - **Super-Resolution**: `upscale_2x: true` or `upscale_scale` (`1.0–4.0`) + `upscale_model` (`realesrgan-x2`, `realesrgan-x4`, `realesrgan-anime` via `spandrel`, audio-preserving)
+  - **Optical-Flow Frame Interpolation**: `rife_2x: true` or `rife_multiplier` / `rife_target_fps` (RIFE v4.25, audio-preserving)
+  - **Instant Motion QC & Chaining**: `qc_strip: true` (`qc_frames`, default 6) downloads `<stem>_qc.png`; `save_last_frame: true` downloads `<stem>_last_frame.png`
+- **Multi-Shot Batch Queue (`video_generate_batch`, v1.3.0)**:
+  - Render up to 32 shots sequentially on a single warm Colab VM with automatic Colab WebSocket disconnect self-healing (`max_session_retries`), optional `chain_last_frame`, automatic per-shot QC strips, incremental `batch_manifest.json`, and `stop_after: true` auto-shutdown.
 
 ---
 
@@ -46,7 +52,7 @@ Install **`Colab Video Studio`** (`colab-video-studio`) in one click.
       "args": [
         "--quiet",
         "--from",
-        "git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.0.0",
+        "git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.3.0",
         "colab-video-studio-mcp"
       ],
       "env": {
@@ -62,12 +68,14 @@ Install **`Colab Video Studio`** (`colab-video-studio`) in one click.
 
 ### 3. Standalone CLI
 ```bash
-uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.0.0 colab-video-studio models
-uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.0.0 colab-video-studio doctor
-uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.0.0 colab-video-studio generate \
-  --model wan-2.2-ti2v-5b --aspect-ratio 9:16 --duration 3 \
+uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.3.0 colab-video-studio models
+uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.3.0 colab-video-studio doctor
+uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.3.0 colab-video-studio generate \
+  --model ltx-2.5 --aspect-ratio 9:16 --duration 5 --upscale-2x --rife-2x --qc-strip \
   --prompt "A cinematic 35mm tracking shot of glowing paper lanterns floating down a misty river at dusk."
-uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.0.0 colab-video-studio stop --all
+uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.3.0 colab-video-studio batch \
+  --shots-file storyboard.json --model ltx-2.5 --upscale-2x --rife-2x --chain-last-frame
+uvx --quiet --from git+https://github.com/juliusyolo/colab-video-studio-mcp@v1.3.0 colab-video-studio stop --all
 ```
 
 ---
